@@ -55,7 +55,7 @@
 //! difference is a write with no event.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 use std::sync::{Arc, RwLock};
 
 /// Every creation seen in the two heaps and the misses named by them.
@@ -267,17 +267,396 @@ impl Object {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HeapBounds {
+    count: usize,
+    min: usize,
+    max: usize,
+}
+
+impl HeapBounds {
+    const EMPTY: Self = Self {
+        count: 0,
+        min: usize::MAX,
+        max: 0,
+    };
+}
+
+/// The objects by start (they do not overlap), paired with per-heap live
+/// counts and `[min, max)` bounds maintained in O(1) amortized.
+struct ObjectsTable {
+    map: BTreeMap<usize, Arc<Object>>,
+    heaps: [HeapBounds; 2],
+}
+
+impl ObjectsTable {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            heaps: [HeapBounds::EMPTY; 2],
+        }
+    }
+
+    fn recompute_bounds(&mut self) {
+        self.heaps = [HeapBounds::EMPTY; 2];
+        for o in self.map.values() {
+            let h = &mut self.heaps[o.heap as usize];
+            h.count += 1;
+            h.min = h.min.min(o.start);
+            h.max = h.max.max(o.start.saturating_add(o.len));
+        }
+    }
+
+    fn insert_replacing(&mut self, object: &Arc<Object>) -> (Vec<Arc<Object>>, bool) {
+        let end = object.start.saturating_add(object.len);
+        let over: Vec<usize> = meeting(&self.map, object.start, end)
+            .filter(|o| !Arc::ptr_eq(o, object))
+            .map(|o| o.start)
+            .collect();
+        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        let prev = self.map.insert(object.start, object.clone());
+        let changed = if !stale.is_empty() {
+            self.recompute_bounds();
+            true
+        } else if let Some(prev) = prev {
+            if Arc::ptr_eq(&prev, object) {
+                false
+            } else {
+                self.recompute_bounds();
+                true
+            }
+        } else {
+            let h = &mut self.heaps[object.heap as usize];
+            h.count += 1;
+            h.min = h.min.min(object.start);
+            h.max = h.max.max(end);
+            true
+        };
+        (stale, changed)
+    }
+
+    fn insert_if_disjoint(&mut self, object: &Arc<Object>) -> bool {
+        let end = object.start.saturating_add(object.len);
+        if meeting(&self.map, object.start, end).next().is_some() {
+            return false;
+        }
+        self.map.insert(object.start, object.clone());
+        let h = &mut self.heaps[object.heap as usize];
+        h.count += 1;
+        h.min = h.min.min(object.start);
+        h.max = h.max.max(end);
+        true
+    }
+
+    fn remove_key(&mut self, start: usize, want_borrowed: bool) -> Option<Arc<Object>> {
+        if self.map.get(&start).is_none_or(|o| o.borrowed != want_borrowed) {
+            return None;
+        }
+        let gone = self.map.remove(&start)?;
+        let heap = gone.heap;
+        let h = &mut self.heaps[heap as usize];
+        h.count -= 1;
+        let end = gone.start.saturating_add(gone.len);
+        if h.count == 0 {
+            *h = HeapBounds::EMPTY;
+        } else {
+            // Objects do not overlap, so starts and ends are monotonically
+            // non-decreasing in `BTreeMap` key order.
+            if gone.start == h.min {
+                h.min = self
+                    .map
+                    .values()
+                    .find(|o| o.heap == heap)
+                    .map_or(usize::MAX, |o| o.start);
+            }
+            if end == h.max {
+                h.max = self
+                    .map
+                    .values()
+                    .rev()
+                    .find(|o| o.heap == heap)
+                    .map_or(0, |o| o.start.saturating_add(o.len));
+            }
+        }
+        Some(gone)
+    }
+
+    fn remove_meeting(&mut self, start: usize, end: usize) -> Vec<Arc<Object>> {
+        let over: Vec<usize> = meeting(&self.map, start, end).map(|o| o.start).collect();
+        if over.is_empty() {
+            return Vec::new();
+        }
+        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        self.recompute_bounds();
+        stale
+    }
+}
+
+/// Cache-line-aligned seqlock summary of per-heap live bounds in [`ObjectsTable`].
+///
+/// Writers serialize under `ObjectIndex::table.write()`. Readers check both
+/// heaps' live `[min, max)` spans with zero locks and zero atomic RMWs,
+/// rejecting addresses in the graphics heap, alias pool, streaming arena, and
+/// inter-heap gaps before ever touching `RwLock::read()`.
+#[repr(align(64))]
+struct ObjectsFast {
+    seq: AtomicU64,
+    wc_count: AtomicUsize,
+    wc_min: AtomicUsize,
+    wc_max: AtomicUsize,
+    coh_count: AtomicUsize,
+    coh_min: AtomicUsize,
+    coh_max: AtomicUsize,
+}
+
+impl ObjectsFast {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            wc_count: AtomicUsize::new(0),
+            wc_min: AtomicUsize::new(usize::MAX),
+            wc_max: AtomicUsize::new(0),
+            coh_count: AtomicUsize::new(0),
+            coh_min: AtomicUsize::new(usize::MAX),
+            coh_max: AtomicUsize::new(0),
+        }
+    }
+
+    fn publish(&self, table: &ObjectsTable) {
+        let s = self.seq.load(Relaxed);
+        debug_assert_eq!(s & 1, 0);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        let [wc, coh] = table.heaps;
+        self.wc_count.store(wc.count, Relaxed);
+        self.wc_min.store(wc.min, Relaxed);
+        self.wc_max.store(wc.max, Relaxed);
+        self.coh_count.store(coh.count, Relaxed);
+        self.coh_min.store(coh.min, Relaxed);
+        self.coh_max.store(coh.max, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    #[inline]
+    fn snapshot(&self) -> Option<[HeapBounds; 2]> {
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let wc = HeapBounds {
+            count: self.wc_count.load(Relaxed),
+            min: self.wc_min.load(Relaxed),
+            max: self.wc_max.load(Relaxed),
+        };
+        let coh = HeapBounds {
+            count: self.coh_count.load(Relaxed),
+            min: self.coh_min.load(Relaxed),
+            max: self.coh_max.load(Relaxed),
+        };
+        fence(Acquire);
+        if self.seq.load(Relaxed) != s1 {
+            return None;
+        }
+        Some([wc, coh])
+    }
+}
+
+struct ObjectIndex {
+    table: RwLock<ObjectsTable>,
+    fast: ObjectsFast,
+}
+
+impl ObjectIndex {
+    const fn new() -> Self {
+        Self {
+            table: RwLock::new(ObjectsTable::new()),
+            fast: ObjectsFast::new(),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ObjectsTable> {
+        self.table.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ObjectsTable> {
+        self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True if a registered object could exist with exact start key `start`
+    /// (conservatively true during a concurrent write).
+    #[inline]
+    fn may_hold_key(&self, start: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min <= start && start <= wc.max)
+            || (coh.count > 0 && coh.min <= start && start <= coh.max)
+    }
+
+    /// True if a registered object could hold byte `address`.
+    #[inline]
+    fn may_hold_addr(&self, address: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min <= address && address < wc.max)
+            || (coh.count > 0 && coh.min <= address && address < coh.max)
+    }
+
+    /// True if a registered object could contain all of `[at, end)`.
+    #[inline]
+    fn may_contain(&self, at: usize, end: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min <= at && at < wc.max && end <= wc.max)
+            || (coh.count > 0 && coh.min <= at && at < coh.max && end <= coh.max)
+    }
+
+    /// True if a registered object could share a byte with `[at, end)`.
+    #[inline]
+    fn may_meet(&self, at: usize, end: usize) -> bool {
+        let Some([wc, coh]) = self.fast.snapshot() else {
+            return true;
+        };
+        (wc.count > 0 && wc.min < end && at < wc.max)
+            || (coh.count > 0 && coh.min < end && at < coh.max)
+    }
+
+    fn insert_replacing(&self, object: &Arc<Object>) -> Vec<Arc<Object>> {
+        let mut table = self.write();
+        let (stale, changed) = table.insert_replacing(object);
+        if changed {
+            self.fast.publish(&table);
+        }
+        stale
+    }
+
+    fn insert_borrowed(&self, object: &Arc<Object>) -> bool {
+        let mut table = self.write();
+        if !table.insert_if_disjoint(object) {
+            return false;
+        }
+        self.fast.publish(&table);
+        true
+    }
+
+    fn allocated_over(&self, start: usize, len: usize) -> Vec<Arc<Object>> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let end = start.saturating_add(len);
+        if !self.may_meet(start, end) {
+            return Vec::new();
+        }
+        if meeting(&self.read().map, start, end).next().is_none() {
+            return Vec::new();
+        }
+        let mut table = self.write();
+        let stale = table.remove_meeting(start, end);
+        if !stale.is_empty() {
+            self.fast.publish(&table);
+        }
+        stale
+    }
+
+    fn remove_key(&self, start: usize, want_borrowed: bool) -> Option<Arc<Object>> {
+        if !self.may_hold_key(start) {
+            return None;
+        }
+        if !self.read().map.get(&start).is_some_and(|o| o.borrowed == want_borrowed) {
+            return None;
+        }
+        let mut table = self.write();
+        let gone = table.remove_key(start, want_borrowed)?;
+        self.fast.publish(&table);
+        Some(gone)
+    }
+
+    #[inline]
+    fn meets(&self, start: usize, len: usize) -> bool {
+        let end = start.saturating_add(len.max(1));
+        self.may_meet(start, end) && meeting(&self.read().map, start, end).next().is_some()
+    }
+
+    #[inline]
+    fn at(&self, start: usize) -> Option<Arc<Object>> {
+        if !self.may_hold_key(start) {
+            return None;
+        }
+        self.read().map.get(&start).cloned()
+    }
+
+    #[inline]
+    fn holding(&self, address: usize) -> Option<Arc<Object>> {
+        if !self.may_hold_addr(address) {
+            return None;
+        }
+        let table = self.read();
+        table
+            .map
+            .range(..=address)
+            .next_back()
+            .map(|(_, o)| o)
+            .filter(|o| address < o.start.saturating_add(o.len))
+            .cloned()
+    }
+
+    #[inline]
+    fn in_one(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        if !self.may_contain(at, end) {
+            return false;
+        }
+        let table = self.read();
+        table
+            .map
+            .range(..=at)
+            .next_back()
+            .map(|(_, o)| o)
+            .is_some_and(|o| {
+                let obj_end = o.start.saturating_add(o.len);
+                at < obj_end && o.in_class() && end <= obj_end
+            })
+    }
+
+    fn leave_over(&self, at: usize, len: usize, why: Leave) {
+        if len == 0 {
+            return;
+        }
+        let end = at.saturating_add(len);
+        if !self.may_meet(at, end) {
+            return;
+        }
+        let mut first: Option<Arc<Object>> = None;
+        let mut rest: Vec<Arc<Object>> = Vec::new();
+        {
+            let table = self.read();
+            for o in meeting(&table.map, at, end).filter(|o| o.in_class()) {
+                if first.is_none() {
+                    first = Some(o.clone());
+                } else {
+                    rest.push(o.clone());
+                }
+            }
+        }
+        if let Some(o) = first {
+            o.leave(why);
+            for o in rest {
+                o.leave(why);
+            }
+        }
+    }
+}
+
 /// The objects by start; they do not overlap.
-static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
+static OBJECTS: ObjectIndex = ObjectIndex::new();
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    OBJECTS.write().unwrap_or_else(|e| e.into_inner())
+#[cfg(feature = "diagnostics")]
+fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
+    OBJECTS.read()
 }
 
 /// Whether any object was registered.
@@ -302,7 +681,7 @@ pub(crate) fn registered_over(start: usize, len: usize) {
 
 /// The objects of `map` sharing a byte with `[at, end)`.
 fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl Iterator<Item = &Arc<Object>> {
-    map.range(..end).rev().take_while(move |(_, o)| o.start + o.len > at).map(|(_, o)| o)
+    map.range(..end).rev().take_while(move |(_, o)| o.start.saturating_add(o.len) > at).map(|(_, o)| o)
 }
 
 /// The class's rule for a creation that allocated `[start, start + len)`
@@ -334,17 +713,8 @@ pub(crate) fn left_out(why: Out) {
 /// release was not seen: counted, must be 0), which are returned for the
 /// caller to let their entries go. The check takes its first hash.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
-    let stale: Vec<Arc<Object>> = {
-        let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
-        map.insert(object.start, object.clone());
-        ANY.store(true, Relaxed);
-        stale
-    };
+    let stale = OBJECTS.insert_replacing(object);
+    ANY.store(true, Release);
     add(CREATED + object.heap as usize, 1);
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
     add(if object.by_api { BY_API } else { AT_RETURN }, 1);
@@ -361,20 +731,18 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
 /// class: objects still registered over it (releases not seen) are taken
 /// out (counted with [`created`]'s) and returned.
 pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
-    if !ANY.load(Relaxed) || len == 0 {
-        return Vec::new();
+    let stale = OBJECTS.allocated_over(start, len);
+    if !stale.is_empty() {
+        add(STALE, stale.len() as u64);
     }
-    let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
-    add(STALE, stale.len() as u64);
     stale
 }
 
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
+#[inline]
 pub(crate) fn meets(start: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && meeting(&objects(), start, start.saturating_add(len.max(1))).next().is_some()
+    OBJECTS.meets(start, len)
 }
 
 /// The title's creation of `object` on borrowed memory returned true: it is
@@ -382,14 +750,10 @@ pub(crate) fn meets(start: usize, len: usize) -> bool {
 /// memory (false: nothing is let go, the memory has a live owner). The
 /// check takes its first hash.
 pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
-    {
-        let mut map = objects_mut();
-        if meeting(&map, object.start, object.start + object.len).next().is_some() {
-            return false;
-        }
-        map.insert(object.start, object.clone());
-        ANY.store(true, Relaxed);
+    if !OBJECTS.insert_borrowed(object) {
+        return false;
     }
+    ANY.store(true, Release);
     add(BORROWED_IN + object.heap as usize, 1);
     add(BORROWED_IN_BYTES + object.heap as usize, object.len as u64);
     #[cfg(feature = "diagnostics")]
@@ -407,15 +771,7 @@ pub(crate) fn borrowed_out(why: Out) {
 /// buffer owned): out of the registry (returned). An object on borrowed
 /// memory there stays (its own release is [`released_borrowed`]).
 pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
-        return None;
-    }
-    let mut map = objects_mut();
-    if map.get(&start).is_none_or(|o| o.borrowed) {
-        return None;
-    }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = OBJECTS.remove_key(start, false)?;
     add(RELEASED, 1);
     Some(gone)
 }
@@ -424,52 +780,34 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
 /// the object on borrowed memory there, if any, out of the registry
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
-        return None;
-    }
-    let mut map = objects_mut();
-    if !map.get(&start).is_some_and(|o| o.borrowed) {
-        return None;
-    }
-    let gone = map.remove(&start)?;
-    drop(map);
+    let gone = OBJECTS.remove_key(start, true)?;
     add(BORROWED_RELEASED, 1);
     Some(gone)
 }
 
 /// The object at `start`, in the class or not.
+#[inline]
 pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
-        return None;
-    }
-    objects().get(&start).cloned()
+    OBJECTS.at(start)
 }
 
 /// The object holding `address`, in the class or not.
+#[inline]
 pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
-        return None;
-    }
-    let map = objects();
-    map.range(..=address).next_back().map(|(_, o)| o).filter(|o| address < o.start + o.len).cloned()
+    OBJECTS.holding(address)
 }
 
 /// Whether all of `[at, at + len)` lies in one object of the class.
+#[inline]
 pub(crate) fn in_one(at: usize, len: usize) -> bool {
-    holding(at).is_some_and(|o| o.in_class() && at + len.max(1) <= o.start + o.len)
+    OBJECTS.in_one(at, len)
 }
 
 /// The objects of the class sharing a byte with `[at, at + len)` leave it
 /// for `why`.
+#[inline]
 pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
-    if !ANY.load(Relaxed) || len == 0 {
-        return;
-    }
-    let hit: Vec<Arc<Object>> =
-        meeting(&objects(), at, at.saturating_add(len)).filter(|o| o.in_class()).cloned().collect();
-    for o in hit {
-        o.leave(why);
-    }
+    OBJECTS.leave_over(at, len, why);
 }
 
 /// The layer is about to write title memory `[at, at + len)` (a copy-back,
@@ -477,9 +815,7 @@ pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
 /// there leave it.
 #[inline]
 pub(crate) fn layer_writes(at: usize, len: usize) {
-    if ANY.load(Relaxed) {
-        leave_over(at, len, Leave::LayerWrite);
-    }
+    leave_over(at, len, Leave::LayerWrite);
 }
 
 /// A list of the title's names `[at, at + len)` as a copy's destination,
@@ -488,9 +824,7 @@ pub(crate) fn layer_writes(at: usize, len: usize) {
 /// copies.
 #[inline]
 pub(crate) fn destination(at: usize, len: usize) {
-    if ANY.load(Relaxed) {
-        leave_over(at, len, Leave::CopyDest);
-    }
+    leave_over(at, len, Leave::CopyDest);
 }
 
 /// Write locks opened on objects so far, counted after the object's own
@@ -854,8 +1188,8 @@ pub(crate) mod check {
         let mut bytes = 0usize;
         let mut next = 0usize;
         {
-            let map = objects();
-            for (&start, o) in map.range(from..).chain(map.range(..from)) {
+            let table = objects();
+            for (&start, o) in table.map.range(from..).chain(table.map.range(..from)) {
                 if bytes >= PER_FRAME {
                     next = start;
                     break;
@@ -936,9 +1270,9 @@ pub(crate) fn report(frames: f64) {
     let per = |i: usize| d[i] as f64 / frames;
     let mb = |i: usize| d[i] as f64 / 1e6 / frames;
     let (alive, alive_bytes, left, left_bytes, used) = {
-        let map = objects();
+        let table = objects();
         let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for o in map.values() {
+        for o in table.map.values() {
             if o.in_class() {
                 v.0 += 1;
                 v.1 += o.len as u64;
@@ -976,8 +1310,8 @@ pub(crate) fn report(frames: f64) {
         ever[OVERLAID],
     );
     let (borrowed, borrowed_bytes) = {
-        let map = objects();
-        map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
+        let table = objects();
+        table.map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
     };
     let outs: Vec<String> = (0..OUTS)
         .map(|i| format!("{} {:.2} ({} since the start)", OUT_WORDS[i], per(BORROWED_OUT + i), ever[BORROWED_OUT + i]))
@@ -1087,4 +1421,265 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
+        Object::new(start, len, 0, 0, heap, false, borrowed)
+    }
+
+    #[test]
+    fn object_index_per_heap_bounds_and_queries_match_reference() {
+        let idx = ObjectIndex::new();
+        let mut reference: BTreeMap<usize, Arc<Object>> = BTreeMap::new();
+
+        let check = |idx: &ObjectIndex, reference: &BTreeMap<usize, Arc<Object>>| {
+            let probes = [
+                (0x1000usize, 0x100usize),
+                (0x2000, 0),
+                (0x2000, 0x1000),
+                (0x2800, 0x0800),
+                (0x2800, 0x0801),
+                (0x3000, 0x1000),
+                (0x4000, 0x1000), // gap between WC and Coherent
+                (0x6000, 0x1000),
+                (0x6800, 0x1000),
+                (0x7000, 0x1000),
+                (0x8000, 0x1000),
+                (0x9000, 0x1000),
+            ];
+            for &(at, len) in &probes {
+                let end = at.saturating_add(len.max(1));
+                let ref_at = reference.get(&at).map(Arc::as_ptr);
+                let ref_holding = reference
+                    .range(..=at)
+                    .next_back()
+                    .map(|(_, o)| o)
+                    .filter(|o| at < o.start.saturating_add(o.len))
+                    .map(Arc::as_ptr);
+                let ref_in_one = reference
+                    .range(..=at)
+                    .next_back()
+                    .map(|(_, o)| o)
+                    .is_some_and(|o| {
+                        let o_end = o.start.saturating_add(o.len);
+                        at < o_end && o.in_class() && end <= o_end
+                    });
+                let ref_meets = meeting(reference, at, end).next().is_some();
+
+                assert_eq!(idx.at(at).as_ref().map(Arc::as_ptr), ref_at, "at({at:#x})");
+                assert_eq!(idx.holding(at).as_ref().map(Arc::as_ptr), ref_holding, "holding({at:#x})");
+                assert_eq!(idx.in_one(at, len), ref_in_one, "in_one({at:#x}, {len:#x})");
+                assert_eq!(idx.meets(at, len), ref_meets, "meets({at:#x}, {len:#x})");
+            }
+            // Verify internal bounds mirror the map exactly.
+            let t = idx.read();
+            for heap in [Heap::WcHeap, Heap::Coherent] {
+                let mut count = 0usize;
+                let mut min = usize::MAX;
+                let mut max = 0usize;
+                for o in reference.values().filter(|o| o.heap == heap) {
+                    count += 1;
+                    min = min.min(o.start);
+                    max = max.max(o.start.saturating_add(o.len));
+                }
+                let h = t.heaps[heap as usize];
+                assert_eq!((h.count, h.min, h.max), (count, min, max), "bounds for {heap:?}");
+            }
+        };
+
+        // 1. Empty table.
+        check(&idx, &reference);
+        assert!(idx.remove_key(0x2000, false).is_none());
+        assert!(idx.allocated_over(0x2000, 0x1000).is_empty());
+
+        // 2. Insert WC and Coherent objects with a gap [0x4000, 0x6000) between them.
+        let wc1 = make_obj(0x2000, 0x1000, Heap::WcHeap, false);
+        let wc2 = make_obj(0x3000, 0x1000, Heap::WcHeap, true);
+        let coh1 = make_obj(0x6000, 0x1000, Heap::Coherent, false);
+        let coh2 = make_obj(0x8000, 0x1000, Heap::Coherent, false);
+
+        assert!(idx.insert_replacing(&wc1).is_empty());
+        reference.insert(wc1.start, wc1.clone());
+        // Re-inserting the exact same Arc must not double-count.
+        assert!(idx.insert_replacing(&wc1).is_empty());
+        check(&idx, &reference);
+
+        // Borrowed insert rejects overlap, succeeds when disjoint.
+        let wc_overlap = make_obj(0x2800, 0x1000, Heap::WcHeap, true);
+        assert!(!idx.insert_borrowed(&wc_overlap));
+        assert!(idx.insert_borrowed(&wc2));
+        reference.insert(wc2.start, wc2.clone());
+
+        assert!(idx.insert_replacing(&coh1).is_empty());
+        assert!(idx.insert_replacing(&coh2).is_empty());
+        reference.insert(coh1.start, coh1.clone());
+        reference.insert(coh2.start, coh2.clone());
+        check(&idx, &reference);
+
+        // Inter-heap gap [0x4000, 0x6000) must be rejected lock-free by fast bounds.
+        assert!(!idx.may_meet(0x4000, 0x5000));
+        assert!(!idx.may_hold_addr(0x4500));
+        assert!(!idx.may_hold_key(0x4500));
+        assert!(!idx.may_contain(0x4000, 0x5000));
+
+        // 3. Wrong borrowed flag must not remove the entry.
+        assert!(idx.remove_key(wc2.start, false).is_none());
+        assert!(idx.remove_key(wc1.start, true).is_none());
+        assert!(idx.remove_key(wc2.start, true).is_some());
+        reference.remove(&wc2.start);
+        check(&idx, &reference);
+
+        // 4. Zero-length object replaced by a different Arc on the other heap keeps bounds exact.
+        let zero = make_obj(0x7000, 0, Heap::WcHeap, false);
+        assert!(idx.insert_replacing(&zero).is_empty());
+        reference.insert(zero.start, zero.clone());
+        check(&idx, &reference);
+        assert!(idx.at(0x7000).is_some());
+        let repl = make_obj(0x7000, 0x400, Heap::Coherent, false);
+        assert!(idx.insert_replacing(&repl).is_empty());
+        reference.insert(repl.start, repl.clone());
+        check(&idx, &reference);
+
+        // 5. leave_over marks multiple objects left without losing registry entries.
+        idx.leave_over(0x6000, 0x2500, Leave::CopyDest);
+        assert!(!coh1.in_class());
+        assert!(!repl.in_class());
+        assert!(!coh2.in_class());
+        assert!(wc1.in_class());
+        check(&idx, &reference);
+
+        // 6. allocated_over removes overlapping entries and recomputes bounds.
+        let gone = idx.allocated_over(0x6000, 0x2500);
+        assert_eq!(gone.len(), 3);
+        reference.remove(&coh1.start);
+        reference.remove(&repl.start);
+        reference.remove(&coh2.start);
+        check(&idx, &reference);
+
+        // 7. Removing last WC object resets WC bounds to empty.
+        assert!(idx.remove_key(wc1.start, false).is_some());
+        reference.remove(&wc1.start);
+        check(&idx, &reference);
+    }
+
+    #[test]
+    fn object_index_concurrent_seqlock_and_release_stress() {
+        use std::sync::Barrier;
+
+        const READERS: usize = 4;
+        const ITERS: usize = 2_000;
+        let idx = ObjectIndex::new();
+        let perm_wc = make_obj(0x1000_0000, 0x10_0000, Heap::WcHeap, false);
+        let perm_coh = make_obj(0x6000_0000, 0x10_0000, Heap::Coherent, false);
+        idx.insert_replacing(&perm_wc);
+        idx.insert_replacing(&perm_coh);
+
+        let done = AtomicBool::new(false);
+        let start = Barrier::new(READERS + 1);
+        let (idx_ref, done_ref, start_ref) = (&idx, &done, &start);
+
+        std::thread::scope(|s| {
+            for r in 0..READERS {
+                s.spawn(move || {
+                    start_ref.wait();
+                    let mut n = 0usize;
+                    while !done_ref.load(Acquire) || n < 64 {
+                        // Permanent sentinels in both heaps must stay visible.
+                        assert!(idx_ref.in_one(0x1000_1000, 0x1000));
+                        assert!(idx_ref.in_one(0x6000_1000, 0x1000));
+                        assert!(idx_ref.meets(0x1000_0000, 0x100));
+                        // Gap between heaps and addresses above both must never match.
+                        assert!(!idx_ref.meets(0x4000_0000, 0x1000));
+                        assert!(!idx_ref.in_one(0x4000_0000, 0x1000));
+                        assert!(idx_ref.holding(0x9000_0000).is_none());
+                        // Non-class release misses stay fast and return None.
+                        assert!(idx_ref.remove_key(0x4000_0000 + ((n + r) & 0xFF) * 0x100, false).is_none());
+                        n += 1;
+                    }
+                });
+            }
+            s.spawn(move || {
+                start_ref.wait();
+                for step in 0..ITERS {
+                    let slot = step & 31;
+                    let base = 0x2000_0000 + slot * 0x1_0000;
+                    if idx_ref.remove_key(base, false).is_none() {
+                        let obj = make_obj(base, 0x4000, Heap::WcHeap, false);
+                        idx_ref.insert_replacing(&obj);
+                    }
+                }
+                done_ref.store(true, Release);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_object_index_vs_rwlock() {
+        use std::time::Instant;
+
+        let idx = ObjectIndex::new();
+        let old: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new());
+        for i in 0..256usize {
+            let wc = make_obj(0x2_0000_0000 + i * 0x20_0000, 0x10_0000, Heap::WcHeap, false);
+            let coh = make_obj(0x6_0000_0000 + i * 0x20_0000, 0x10_0000, Heap::Coherent, false);
+            idx.insert_replacing(&wc);
+            idx.insert_replacing(&coh);
+            let mut g = old.write().unwrap();
+            g.insert(wc.start, wc);
+            g.insert(coh.start, coh);
+        }
+
+        // Typical graphics-heap / alias-pool / streaming-arena write/copy probes outside WC & coherent.
+        let probes = [
+            (0x1_1000_0000usize, 0x1000usize),
+            (0x4_2000_0000usize, 0x4000usize),
+            (0x8_3000_0000usize, 0x1000usize),
+            (0x9_4000_0000usize, 0x2000usize),
+        ];
+        let threads = 8usize;
+        let iters = 1_000_000usize;
+
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut hits = 0usize;
+                    for i in 0..iters {
+                        let (at, len) = probes[i & 3];
+                        let ok = meeting(&old.read().unwrap(), at, at.saturating_add(len)).next().is_some();
+                        hits += usize::from(ok);
+                    }
+                    std::hint::black_box(hits);
+                });
+            }
+        });
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut hits = 0usize;
+                    for i in 0..iters {
+                        let (at, len) = probes[i & 3];
+                        hits += usize::from(idx.meets(at, len));
+                    }
+                    std::hint::black_box(hits);
+                });
+            }
+        });
+        let new_dt = t1.elapsed();
+
+        eprintln!(
+            "8T x {iters} bufobj probes (512 objects across WC+Coherent): old(RwLock+BTreeMap)={:.2} ms -> new(ObjectIndex seqlock)={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
+    }
 }
