@@ -126,6 +126,7 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub(crate) mod telemetry;
 mod vmcalls;
 mod watch;
 pub mod wcheap;

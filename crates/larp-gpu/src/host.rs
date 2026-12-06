@@ -13103,8 +13103,10 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
-    fn intervals_line(&mut self) {
+    fn intervals_line(&mut self) -> (f64, f64) {
         let mut times = std::mem::take(&mut self.intervals);
+        let mut p99_ms = 0.0;
+        let mut longest_ms = 0.0;
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -13112,6 +13114,8 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            p99_ms = at(&times, 0.99);
+            longest_ms = at(&times, 1.0);
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
@@ -13119,8 +13123,8 @@ impl Meter {
                 at(&times, 0.0),
                 at(&times, 0.5),
                 at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
+                p99_ms,
+                longest_ms,
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
@@ -13128,13 +13132,24 @@ impl Meter {
         }
         times.clear();
         self.intervals = times;
+        (p99_ms, longest_ms)
     }
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            let shared_mb = if us >= 50_000 {
+                host()
+                    .and_then(|h| h.video_memory_groups())
+                    .map(|[_, shared]| shared[1] >> 20)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            crate::telemetry::record_frame_interval(us, crate::pipeline::making(), shared_mb);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13318,7 +13333,7 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
-            self.intervals_line();
+            let (last_p99_ms, last_longest_ms) = self.intervals_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -13433,9 +13448,30 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
-            if let Some(groups) = host().and_then(|h| h.video_memory_groups()) {
+            let groups = host().and_then(|h| h.video_memory_groups());
+            if let Some(groups) = groups {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            let (vram_budget_mb, vram_used_mb, shared_gpu_mb) = groups
+                .map(|[own, shared]| (own[0] >> 20, own[1] >> 20, shared[1] >> 20))
+                .unwrap_or((0, 0, 0));
+            crate::telemetry::record_periodic(crate::telemetry::PeriodicSample {
+                fps,
+                frametime_ms: ms,
+                cpu_prep_ms: cpu,
+                gpu_ms: gpu,
+                copy_mb,
+                draws,
+                dropped_pipelines: dropped,
+                making_pipelines: crate::pipeline::making(),
+                vram_used_mb,
+                vram_budget_mb,
+                shared_gpu_mb,
+                null_view_hits: crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+                gpu_busy_pct: busy,
+                p99_ms: last_p99_ms,
+                longest_ms: last_longest_ms,
+            });
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
