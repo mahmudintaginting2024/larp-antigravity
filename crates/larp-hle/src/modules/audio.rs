@@ -978,6 +978,7 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
+            larp_gpu::telemetry::record_audio_underrun();
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }

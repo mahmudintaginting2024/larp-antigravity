@@ -1,0 +1,169 @@
+{
+  "id": "larp-antigravity",
+  "name": "Larp - Antigravity (v0.4 / CNF v1.2.4)",
+  "gitUrl": "https://github.com/mahmudintaginting2024/larp-antigravity.git",
+  "dependencies": [
+    {
+      "name": "Git",
+      "wingetId": "Git.Git",
+      "check": "command:git"
+    }
+  ],
+  "buildCommands": [],
+  "exe": "bin\\larp.exe",
+  "launchArgs": "run \"{gameExe}\" --execute",
+  "notes": "Larp - Antigravity v0.4 (CNF v1.2.4 @ 709f863, Cache: NONE): Single mmap pipelines.lib pack (LARP_PIPELINE_PACK=1), Adaptive Per-Distance 8 GB VRAM Mip Governor (LARP_VRAM_GOVERNOR=1), opt-in True Async Compute (LARP_ASYNC_COMPUTE=1), HDR NaN/Inf sanitizer (#1816/#577 mitigation), NVML + Disk I/O + 8-profiler telemetry v0.4, Hardware Capability Probe, and RTX 4060 8 GB Balanced 60-FPS profile. Replace <RUNNER_DIR> with your extracted runner folder path.",
+  "recommended": {
+    "nvidia": {
+      "summary": "Larp - Antigravity v0.4 (CNF v1.2.4) for 8 GB NVIDIA RTX 40-series GPUs: pipelines.lib mmap pack, Adaptive Per-Distance VRAM Mip Governor (sharp near textures, far shed first), 1080p + DLSS Quality (720p internal) + DLSS FG 2x + Reflex Boost, 6.4 GB card budget + 2800 MB stream budget + 512 MB kept mips, permanent square-shadow fix (#1858), and NVML + 8-profiler telemetry v0.4.",
+      "args": "--card-budget 6400 --stream-budget 2800",
+      "env": [
+        {
+          "name": "LARP_PIPELINE_PACK",
+          "value": "1",
+          "desc": "Enables single memory-mapped pipelines.lib pack with O(1) zero-syscall reads and background migration of legacy .blob files."
+        },
+        {
+          "name": "LARP_VRAM_GOVERNOR",
+          "value": "1",
+          "desc": "Adaptive Per-Distance 8 GB VRAM Mip Governor: preserves nearest textures (band 3) in Comfort/Warm tiers and sheds distant mips first."
+        },
+        {
+          "name": "LARP_ASYNC_COMPUTE",
+          "value": "0",
+          "desc": "Set to 1 to opt-in to true hardware D3D12_COMMAND_LIST_TYPE_COMPUTE queue with barrier sanitization (0 = safe default)."
+        },
+        {
+          "name": "LARP_RT_BUILD_MODE",
+          "value": "default",
+          "desc": "RT acceleration structure build hint: default, fast_trace, or fast_build."
+        },
+        {
+          "name": "LARP_NVIDIA_SHADOW_REPLACE",
+          "value": "auto",
+          "desc": "Uses full -O3 CS_ShadowRenderTiledCascades replacement on RTX 40 Ada GPUs."
+        },
+        {
+          "name": "LARP_DESCRIPTOR_STRIPES",
+          "value": "1",
+          "desc": "Hashed descriptor lock striping up to 1,024 locks (#1064) to cut contention on high-draw scenes."
+        },
+        {
+          "name": "LARP_KEEP_WORLD_LOAD",
+          "value": "1",
+          "desc": "Keeps up to 256 world-load pipelines resident (#967, auto-pauses below 4 GiB commit headroom)."
+        },
+        {
+          "name": "LARP_TEXTURE_AT_CACHE",
+          "value": "1",
+          "desc": "Enables opt-in per-thread texture_at lookup cache (#1279) for lower CPU overhead."
+        },
+        {
+          "name": "LARP_SHARPENING",
+          "value": "off",
+          "desc": "Disables NIS/FSR sharpening to reduce night-time outlines (NIS HDR NaN/Inf sanitizer also active if enabled)."
+        },
+        {
+          "name": "LARP_RESOLUTION",
+          "value": "1080p",
+          "desc": "1920x1080 output resolution."
+        },
+        {
+          "name": "LARP_UPSCALER",
+          "value": "dlss",
+          "desc": "Uses NVIDIA DLSS upscaler."
+        },
+        {
+          "name": "LARP_UPSCALER_SCALE",
+          "value": "quality",
+          "desc": "DLSS Quality (2/3 scale) on 1920x1080 = exact 1280x720 internal render resolution."
+        },
+        {
+          "name": "LARP_FRAME_GENERATION",
+          "value": "2x",
+          "desc": "Enables 2x Frame Generation."
+        },
+        {
+          "name": "LARP_FRAME_GENERATOR",
+          "value": "dlss",
+          "desc": "Uses NVIDIA DLSS Frame Generation (RTX 40 Ada optical flow)."
+        },
+        {
+          "name": "LARP_REFLEX",
+          "value": "boost",
+          "desc": "NVIDIA Reflex + Boost keeps GPU clocks elevated and stabilizes DLSS FG 2x pacing."
+        },
+        {
+          "name": "LARP_KEPT_MIPS_MB",
+          "value": "512",
+          "desc": "Keeps up to 512 MB of unused texture mips resident alongside the 2800 MB stream budget."
+        },
+        {
+          "name": "LARP_TEXTURE_DETAIL",
+          "value": "1",
+          "desc": "Baseline mip drop for mid/far textures (Adaptive VRAM Governor keeps nearest band 3 sharp in Comfort/Warm tiers)."
+        },
+        {
+          "name": "LARP_FG_HUDLESS",
+          "value": "0",
+          "desc": "Disables extra HUDLess capture buffer to save VRAM with Frame Generation."
+        },
+        {
+          "name": "LARP_PIPELINE_WAIT_MS",
+          "value": "8",
+          "desc": "Caps per-frame pipeline compilation wait at 8 ms to prevent traversal hitches."
+        },
+        {
+          "name": "LARP_FRAME_RATE",
+          "value": "40",
+          "desc": "40 FPS base frame target (up to 80 FPS displayed with 2x Frame Generation)."
+        },
+        {
+          "name": "LARP_CONTROLS",
+          "value": "auto",
+          "desc": "Automatic Mouse & Keyboard (Raw Input) and Gamepad switching."
+        },
+        {
+          "name": "LARP_KEYBOARD_DRIVING",
+          "value": "1",
+          "desc": "PC-style keyboard driving controls."
+        },
+        {
+          "name": "LARP_PROMPTS",
+          "value": "auto",
+          "desc": "Automatically shows keyboard/mouse or controller prompts."
+        },
+        {
+          "name": "LARP_DS_TRIGGERS",
+          "value": "1",
+          "desc": "DualSense adaptive triggers when a PlayStation controller is connected."
+        },
+        {
+          "name": "LARP_CACHE_DIR",
+          "value": "<RUNNER_DIR>\\cache",
+          "desc": "Isolated shader, warm-manifest, and pipelines.lib cache directory."
+        },
+        {
+          "name": "LARP_DATA_DIR",
+          "value": "<RUNNER_DIR>\\data",
+          "desc": "Isolated saves and F10 settings directory."
+        },
+        {
+          "name": "LARP_TELEMETRY_DIR",
+          "value": "<RUNNER_DIR>\\logs",
+          "desc": "Output directory for telemetry.jsonl and session_summary.json."
+        },
+        {
+          "name": "LARP_DLSS_PATH",
+          "value": "<RUNNER_DIR>\\bin\\dlss",
+          "desc": "Bundled NVIDIA DLSS & Frame Generation runtime folder."
+        },
+        {
+          "name": "LARP_FSR_PATH",
+          "value": "<RUNNER_DIR>\\bin\\fsr",
+          "desc": "Bundled AMD FSR runtime folder."
+        }
+      ]
+    }
+  }
+}

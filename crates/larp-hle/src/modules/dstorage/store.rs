@@ -671,6 +671,7 @@ impl Wanted<'_> {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                larp_gpu::telemetry::record_dstorage_served(u64::from(loc.len));
                 Some(stored)
             }
             Err(Unread::NoReader) => {

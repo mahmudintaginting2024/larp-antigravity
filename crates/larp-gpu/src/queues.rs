@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,39 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_ASYNC_COMPUTE=1`: runs host queue [`COMPUTE`] as a true hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with matching compute allocators,
+/// compute command lists, and compute-legal enhanced barrier sanitization).
+/// Off by default (`D3D12_COMMAND_LIST_TYPE_DIRECT`) for maximum stability.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ASYNC_COMPUTE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        if on {
+            tracing::info!("host queues: True Async Compute enabled (LARP_ASYNC_COMPUTE=1 -> D3D12_COMMAND_LIST_TYPE_COMPUTE)");
+        }
+        on
+    })
+}
+
+/// The D3D12 command list/queue type used for host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() && !one() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// Whether a title list of `kind` (`2` = compute) uses a true hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list and allocator.
+pub(crate) fn uses_compute_list(kind: u32) -> bool {
+    kind == 2 && async_compute() && !one()
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -221,12 +248,28 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+/// Lock-free telemetry counters (always active, even without `diagnostics`).
+static TELEM_SUBMITS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+static TELEM_COMPUTE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Telemetry snapshot: `(graphics_submits, compute_submits, compute_waits)`.
+pub(crate) fn submits_snapshot() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        TELEM_SUBMITS[GRAPHICS].load(Relaxed),
+        TELEM_SUBMITS[COMPUTE].load(Relaxed),
+        TELEM_COMPUTE_WAITS.load(Relaxed),
+    )
+}
+
+/// A submission is prepared for host queue `queue` (diagnostics + telemetry).
 pub(crate) fn submitted(queue: usize) {
+    if queue < 2 {
+        TELEM_SUBMITS[queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -245,12 +288,15 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 }
 
 /// Host queue `queue` was told to wait for the other, for `why`
-/// (diagnostics).
+/// (diagnostics + telemetry).
 pub(crate) fn waited(queue: usize, why: usize) {
+    if queue == COMPUTE {
+        TELEM_COMPUTE_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
+    let _ = why;
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a
@@ -466,5 +512,100 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn compute_barrier_sanitization_strips_graphics_only_states() {
+        use crate::barriers::{
+            ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_GENERIC_READ,
+            LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY, sanitize_compute_access,
+            sanitize_compute_layout, sanitize_compute_sync,
+        };
+        // Pixel shading (0x10) / render target (0x40) / all shading (0x1000) collapse to compute shading.
+        assert_eq!(sanitize_compute_sync(0x10 | 0x40), SYNC_COMPUTE_SHADING);
+        assert_eq!(sanitize_compute_sync(0x1000), SYNC_COMPUTE_SHADING);
+        // Copy + pixel shading preserves copy.
+        assert_eq!(sanitize_compute_sync(SYNC_COPY | 0x10), SYNC_COPY);
+        assert_eq!(sanitize_compute_sync(SYNC_ALL), SYNC_ALL);
+        // Render target (0x8) & depth write (0x20) accesses are stripped cleanly.
+        assert_eq!(sanitize_compute_access(0x8 | 0x20), ACCESS_COMMON);
+        assert_eq!(
+            sanitize_compute_access(ACCESS_SHADER_RESOURCE | 0x8 | ACCESS_UNORDERED_ACCESS),
+            ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS
+        );
+        // Render target (2), depth write (4) remap to COMMON; direct generic read (19) remaps to GENERIC_READ.
+        assert_eq!(sanitize_compute_layout(2), LAYOUT_COMMON);
+        assert_eq!(sanitize_compute_layout(4), LAYOUT_COMMON);
+        assert_eq!(sanitize_compute_layout(19), LAYOUT_GENERIC_READ);
+        assert_eq!(sanitize_compute_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware device"]
+    fn async_compute_queue_and_barrier_sanitization_on_hardware() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let dev = device.expect("device should be Some");
+
+        let gfx_q: ID3D12CommandQueue = unsafe {
+            dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("direct queue");
+        let cmp_q: ID3D12CommandQueue = unsafe {
+            dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })
+        }
+        .expect("async compute queue");
+
+        let alloc: ID3D12CommandAllocator =
+            unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE) }.expect("compute allocator");
+        let list: ID3D12GraphicsCommandList =
+            unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None) }
+                .expect("compute list");
+        let list7: ID3D12GraphicsCommandList7 = list.cast().expect("list7");
+
+        // Record a sanitized enhanced global barrier on the hardware compute list.
+        let mut g = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(crate::barriers::sanitize_compute_sync(0x10 | 0x40) as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(crate::barriers::sanitize_compute_sync(0x80) as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(crate::barriers::sanitize_compute_access(0x8 | 0x10) as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(crate::barriers::sanitize_compute_access(0x80) as i32),
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &mut g },
+        };
+        unsafe {
+            list7.Barrier(&[group]);
+            list.Close().expect("close compute list");
+        }
+
+        // Cross-queue fence sync: Graphics signals -> Compute waits & executes -> Compute signals.
+        let fence_g: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence g");
+        let fence_c: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence c");
+        unsafe {
+            gfx_q.Signal(&fence_g, 1).expect("gfx signal");
+            cmp_q.Wait(&fence_g, 1).expect("cmp wait");
+            cmp_q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            cmp_q.Signal(&fence_c, 1).expect("cmp signal");
+        }
+        let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
+        unsafe {
+            fence_c.SetEventOnCompletion(1, event).expect("set event");
+            windows::Win32::System::Threading::WaitForSingleObject(event, 5000);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+        assert_eq!(unsafe { fence_c.GetCompletedValue() }, 1);
     }
 }

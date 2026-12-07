@@ -28,6 +28,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod capabilities;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
@@ -88,6 +89,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
+mod nvml;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -126,7 +128,7 @@ mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
-mod telemetry;
+pub mod telemetry;
 mod texture;
 mod titleviews;
 pub mod planes;

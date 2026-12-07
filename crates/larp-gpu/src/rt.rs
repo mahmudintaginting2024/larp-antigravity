@@ -2629,6 +2629,39 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// `LARP_RT_BUILD_MODE`: `default` (title flags), `fast_trace` (adds
+/// `PREFER_FAST_TRACE`, strips `PREFER_FAST_BUILD`), or `fast_build` (adds
+/// `PREFER_FAST_BUILD`, strips `PREFER_FAST_TRACE`). Keeps `ALLOW_UPDATE`,
+/// `ALLOW_COMPACTION`, and `PERFORM_UPDATE` intact.
+pub(crate) fn build_mode_name() -> &'static str {
+    static MODE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("LARP_RT_BUILD_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("fast_trace") => "fast_trace",
+            Some("fast_build") => "fast_build",
+            _ => "default",
+        }
+    })
+}
+
+fn tuned_build_flags(flags: u32) -> u32 {
+    const PREFER_FAST_TRACE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const PREFER_FAST_BUILD: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    match build_mode_name() {
+        "fast_trace" => (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE,
+        "fast_build" => (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD,
+        _ => flags,
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2638,6 +2671,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = tuned_build_flags(flags);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3453,6 +3487,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            let is_refit = (desc.Inputs.Flags.0 as u32
+                & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32)
+                != 0;
+            crate::telemetry::record_bvh_build(u64::from(desc.Inputs.NumDescs), is_refit);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);

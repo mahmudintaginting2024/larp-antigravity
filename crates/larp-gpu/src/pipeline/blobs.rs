@@ -95,6 +95,8 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Single memory-mapped append-only pack (`pipelines.lib`) when enabled.
+    pack: Option<Arc<super::pack::PackStore>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -174,11 +176,26 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, pack: None, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+    }
+
+    fn attach_pack(&mut self) {
+        if !super::pack::enabled() {
+            return;
+        }
+        if let Some(dir) = &self.entries {
+            match super::pack::PackStore::open(dir) {
+                Ok(pack) => self.pack = Some(Arc::new(pack)),
+                Err(e) => tracing::warn!(error = %e, "pipeline pack: could not open pipelines.lib, using loose blobs"),
+            }
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if self.pack.as_ref().is_some_and(|p| p.contains(name)) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -203,7 +220,10 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope, retained_cap_now());
+        let mut store = Store::new(dir, scope, retained_cap_now());
+        if !cfg!(test) {
+            store.attach_pack();
+        }
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
@@ -546,10 +566,15 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the mmap pack, or on disk.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Found::Blob(blob.clone());
+    }
+    if let Some(pack) = &store.pack
+        && let Some(blob) = pack.get(name)
+    {
+        return Found::Blob(blob);
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -563,7 +588,20 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                let arc: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
+                if let Some(pack) = &store.pack {
+                    // Transparently migrate legacy loose blob into pipelines.lib in background.
+                    let _ = send(Job::PackMigrate {
+                        pack: pack.clone(),
+                        name: name.to_owned(),
+                        blob: arc.clone(),
+                    });
+                }
+                Found::Blob(arc)
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -712,6 +750,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    crate::telemetry::record_pipeline_hotspot(name, KINDS[kind], driver.as_micros() as u64, true);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -759,6 +798,7 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
+    crate::telemetry::record_pipeline_hotspot(name, KINDS[kind], driver.as_micros() as u64, false);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -801,9 +841,22 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 
 /// What the writer is given.
 enum Job {
-    /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    /// An entry: appended to `pipelines.lib` when `pack` is active, or written
+    /// as a loose file otherwise (`replace`: the one there was refused or damaged).
+    Entry {
+        dir: PathBuf,
+        pack: Option<Arc<super::pack::PackStore>>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
+    /// Background migration of a legacy loose `.blob` into `pipelines.lib`.
+    PackMigrate {
+        pack: Arc<super::pack::PackStore>,
+        name: String,
+        blob: Arc<[u8]>,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -821,6 +874,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        pack: store.pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -865,9 +919,30 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pack, pending, name, blob, replace } => {
+                        if let Some(pack) = pack {
+                            let began = Instant::now();
+                            match pack.append(&name, &blob, replace) {
+                                Ok(true) => {
+                                    COUNTS.write.add(began.elapsed());
+                                    COUNTS.written.fetch_add(1, Relaxed);
+                                    COUNTS.written_bytes.fetch_add((56 + blob.len()) as u64, Relaxed);
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                                        tracing::warn!(error = %e, "pipeline pack: append failed, falling back to loose blob");
+                                    }
+                                    write(&dir, &name, &blob, replace);
+                                }
+                            }
+                        } else {
+                            write(&dir, &name, &blob, replace);
+                        }
                         forget(&pending, &name, &blob);
+                    }
+                    Job::PackMigrate { pack, name, blob } => {
+                        let _ = pack.append(&name, &blob, false);
                     }
                     Job::Created => {
                         save_created();

@@ -174,8 +174,11 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        update_governor_tier(f);
     }
     (l.figures, l.heaps)
 }
@@ -214,6 +217,130 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// Adaptive Per-Distance 8 GB VRAM Mip Governor pressure tier:
+/// 0 = Comfort, 1 = Warm, 2 = Pressure, 3 = Emergency.
+static GOV_TIER: AtomicU64 = AtomicU64::new(0);
+/// Lock-free LOD band distribution counters (`0 = furthest .. 3 = nearest`).
+static LOD_BAND_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the Adaptive Per-Distance 8 GB VRAM Governor (`LARP_VRAM_GOVERNOR`)
+/// is enabled. Default ON (`1`); set `LARP_VRAM_GOVERNOR=0` for legacy global drop.
+pub fn vram_governor_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_VRAM_GOVERNOR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"));
+        tracing::info!(enabled = on, "card memory: Adaptive Per-Distance VRAM Mip Governor (LARP_VRAM_GOVERNOR)");
+        on
+    })
+}
+
+fn next_governor_tier(prev: u64, f: Figures) -> u64 {
+    let target = f.target();
+    let budget = f.budget;
+    let used = f.used;
+    let emergency_hi = budget.saturating_sub(192 << 20);
+    let emergency_lo = budget.saturating_sub(320 << 20);
+    let pressure_lo = target.saturating_sub(128 << 20);
+    let warm_hi = target.saturating_sub(384 << 20);
+    let warm_lo = target.saturating_sub(512 << 20);
+
+    if used >= emergency_hi {
+        return 3;
+    }
+    match prev {
+        3 => {
+            if used < emergency_lo {
+                if used >= target { 2 } else if used >= warm_hi { 1 } else { 0 }
+            } else {
+                3
+            }
+        }
+        2 => {
+            if used < pressure_lo {
+                if used >= warm_hi { 1 } else { 0 }
+            } else {
+                2
+            }
+        }
+        1 => {
+            if used >= target {
+                2
+            } else if used < warm_lo {
+                0
+            } else {
+                1
+            }
+        }
+        _ => {
+            if used >= target {
+                2
+            } else if used >= warm_hi {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn update_governor_tier(f: Figures) {
+    let prev = GOV_TIER.load(Relaxed);
+    let next = next_governor_tier(prev, f);
+    if next != prev {
+        GOV_TIER.store(next, Relaxed);
+        tracing::debug!(
+            prev,
+            next,
+            used_mb = f.used >> 20,
+            target_mb = f.target() >> 20,
+            budget_mb = f.budget >> 20,
+            "vram governor: pressure tier changed"
+        );
+    }
+}
+
+fn apply_governor_band(raw_band: u32, user_drop: u32, tier: u64) -> u32 {
+    let raw = raw_band.min(3);
+    match (tier, raw) {
+        // Comfort / Warm: keep nearest textures (band 3) at full sharpness,
+        // shed mid/far textures first under Warm pressure.
+        (0, 3) | (1, 3) => 3,
+        (0, b) => b.saturating_sub(user_drop),
+        (1, b) => b.saturating_sub(user_drop.max(1)),
+        // Pressure: drop nearest by 1 level and aggressively shed mid/far.
+        (2, 3) => 3u32.saturating_sub(user_drop.max(1).min(1)),
+        (2, b) => b.saturating_sub((user_drop.max(1) + 1).min(2)),
+        // Emergency: protect 8 GB VRAM budget from Shared RAM spill.
+        (_, b) => b.saturating_sub(2),
+    }
+}
+
+/// Computes the governed streamed mip band from the title's camera-distance
+/// `raw_band` (3 = nearest, 0 = furthest) and records LOD band telemetry.
+pub fn govern_stream_band(raw_band: u32) -> u32 {
+    let drop = texture_drop();
+    let result = if vram_governor_enabled() {
+        apply_governor_band(raw_band, drop, GOV_TIER.load(Relaxed))
+    } else {
+        raw_band.saturating_sub(drop)
+    };
+    LOD_BAND_COUNTS[result.min(3) as usize].fetch_add(1, Relaxed);
+    result
+}
+
+/// Telemetry snapshot of LOD band counts (`[band0, band1, band2, band3]`)
+/// and active VRAM Governor pressure tier (`0..=3`).
+pub(crate) fn lod_band_snapshot() -> ([u64; 4], u64) {
+    (
+        std::array::from_fn(|i| LOD_BAND_COUNTS[i].load(Relaxed)),
+        GOV_TIER.load(Relaxed),
+    )
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -357,4 +484,49 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod governor_tests {
+    use super::*;
+
+    #[test]
+    fn governor_preserves_near_band_in_comfort_and_warm_and_sheds_far_first() {
+        // Comfort (tier 0) with user_drop=1: nearest stays 3, far drops by 1.
+        assert_eq!(apply_governor_band(3, 1, 0), 3);
+        assert_eq!(apply_governor_band(2, 1, 0), 1);
+        assert_eq!(apply_governor_band(1, 1, 0), 0);
+
+        // Warm (tier 1) even with user_drop=0: nearest stays 3, mid/far shed by 1.
+        assert_eq!(apply_governor_band(3, 0, 1), 3);
+        assert_eq!(apply_governor_band(2, 0, 1), 1);
+        assert_eq!(apply_governor_band(1, 0, 1), 0);
+
+        // Pressure (tier 2): nearest drops 1, far drops 2.
+        assert_eq!(apply_governor_band(3, 1, 2), 2);
+        assert_eq!(apply_governor_band(2, 1, 2), 0);
+
+        // Emergency (tier 3): all bands drop 2 to stop Shared RAM spill.
+        assert_eq!(apply_governor_band(3, 0, 3), 1);
+        assert_eq!(apply_governor_band(2, 0, 3), 0);
+    }
+
+    #[test]
+    fn governor_hysteresis_prevents_tier_oscillation() {
+        let budget = 6400u64 << 20; // 6400 MB (target = 6000 MB)
+        let f = |used_mb: u64| Figures { budget, system: budget, used: used_mb << 20 };
+
+        // Enter Warm at 5650 MB (target - 350 MB >= target - 384 MB)
+        assert_eq!(next_governor_tier(0, f(5650)), 1);
+        // Dropping slightly to 5550 MB stays in Warm (hysteresis floor = 5488 MB)
+        assert_eq!(next_governor_tier(1, f(5550)), 1);
+        // Dropping below 5488 MB returns to Comfort
+        assert_eq!(next_governor_tier(1, f(5400)), 0);
+        // Crossing target (6010 MB) enters Pressure
+        assert_eq!(next_governor_tier(1, f(6010)), 2);
+        // Slight dip to 5920 MB stays in Pressure (hysteresis floor = 5872 MB)
+        assert_eq!(next_governor_tier(2, f(5920)), 2);
+        // Crossing 6220 MB (budget - 180 MB) enters Emergency
+        assert_eq!(next_governor_tier(2, f(6220)), 3);
+    }
 }

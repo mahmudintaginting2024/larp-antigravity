@@ -92,7 +92,7 @@ use crate::host::HostList;
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
@@ -109,7 +109,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
@@ -979,7 +979,80 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    let mut g = wait.global();
+    if list.is_compute() {
+        sanitize_compute_global(&mut g);
+    }
+    record(&list.list7, &[g], &[]);
+}
+
+/// Graphics-only D3D12 enhanced barrier sync bits illegal on `COMPUTE` lists:
+/// INDEX_INPUT (0x4), VERTEX_SHADING (0x8), PIXEL_SHADING (0x10),
+/// DEPTH_STENCIL (0x20), RENDER_TARGET (0x40), RESOLVE (0x400), ALL_SHADING (0x1000).
+const GRAPHICS_ONLY_SYNC: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x1000;
+/// Graphics-only D3D12 enhanced barrier access bits illegal on `COMPUTE` lists:
+/// VERTEX_BUFFER (0x1), INDEX_BUFFER (0x4), RENDER_TARGET (0x8),
+/// DEPTH_STENCIL_WRITE (0x20), DEPTH_STENCIL_READ (0x40),
+/// RESOLVE_DEST (0x1000), RESOLVE_SOURCE (0x2000), SHADING_RATE_SOURCE (0x10000).
+const GRAPHICS_ONLY_ACCESS: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000 | 0x10000;
+
+/// Sanitizes a barrier sync bitmask so it is valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+pub(crate) fn sanitize_compute_sync(sync: u32) -> u32 {
+    if sync == SYNC_NONE || sync == SYNC_ALL {
+        return sync;
+    }
+    let cleaned = sync & !GRAPHICS_ONLY_SYNC;
+    if cleaned != 0 {
+        cleaned
+    } else {
+        SYNC_COMPUTE_SHADING
+    }
+}
+
+/// Sanitizes a barrier access bitmask so it is valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+pub(crate) fn sanitize_compute_access(access: u32) -> u32 {
+    if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        return access;
+    }
+    access & !GRAPHICS_ONLY_ACCESS
+}
+
+/// Sanitizes a barrier texture layout so it is valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+pub(crate) fn sanitize_compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_UNDEFINED
+        | LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_UNORDERED_ACCESS
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST => layout,
+        LAYOUT_DIRECT_GENERIC_READ | LAYOUT_DEPTH_STENCIL_READ => LAYOUT_GENERIC_READ,
+        _ => LAYOUT_COMMON,
+    }
+}
+
+pub(crate) fn sanitize_compute_global(g: &mut Global) {
+    for i in 0..2 {
+        g.sync[i] = sanitize_compute_sync(g.sync[i]);
+        g.access[i] = if g.sync[i] == SYNC_NONE {
+            ACCESS_NO_ACCESS
+        } else {
+            sanitize_compute_access(g.access[i])
+        };
+    }
+}
+
+pub(crate) fn sanitize_compute_texture(t: &mut Texture) {
+    for i in 0..2 {
+        t.sync[i] = sanitize_compute_sync(t.sync[i]);
+        t.layout[i] = sanitize_compute_layout(t.layout[i]);
+        t.access[i] = if t.sync[i] == SYNC_NONE {
+            ACCESS_NO_ACCESS
+        } else {
+            sanitize_compute_access(t.access[i])
+        };
+    }
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1054,6 +1127,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            if list.is_compute() {
+                for g in &mut read.kept {
+                    sanitize_compute_global(g);
+                }
+                for t in &mut read.textures {
+                    sanitize_compute_texture(t);
+                }
+            }
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1095,7 +1176,11 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    let mut g = FULL;
+    if list.is_compute() {
+        sanitize_compute_global(&mut g);
+    }
+    record(&list.list7, &[g], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

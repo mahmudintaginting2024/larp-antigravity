@@ -35,7 +35,7 @@
   git checkout v0.2
   ```
 
-### `v0.3` (Branch: `antigravity-v0.3` & `main`, Tag: `v0.3`)
+### `v0.3` (Branch: `antigravity-v0.3`, Tag: `v0.3`)
 - **Base Commit:** Rebased onto `larpcity/larp` CNF `v1.2.4` @ `709f863` (**10 upstream commits above `v0.2`**, **`Cache: NONE`** — zero shader/pipeline cache invalidation when upgrading from `v0.2`), including:
   - PR `#1230` (`d964563`): Skip submitting untouched empty command lists.
   - PR `#1557` (`54bf91a`): Deduplicate redundant fixed-function state calls & avoid unnecessary depth-bounds `QueryInterface` (`QI`) calls.
@@ -50,6 +50,20 @@
 - **Checkout / Rollback:**
   ```bash
   git checkout v0.3
+  ```
+
+### `v0.4` (Branch: `antigravity-v0.4` & `main`, Tag: `v0.4`)
+- **Base Commit:** Built cleanly atop `v0.3` (`larpcity/larp` CNF `v1.2.4` @ `709f863`, **`Cache: NONE`** — zero shader/pipeline cache invalidation when upgrading from `v0.2`/`v0.3`).
+- **Blueprint Realization (All 6 Remaining Architecture Items):**
+  - **True Async Compute Queue (`LARP_ASYNC_COMPUTE=1`, opt-in):** Dedicated hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`queues.rs`), separate compute command allocators (`allocators.rs`) & idle compute list pool (`list.rs`), plus automatic D3D12 enhanced barrier sanitization (`barriers.rs`) stripping graphics-only sync/access/layout states.
+  - **Single Memory-Mapped Pipeline Pack (`pipelines.lib`, `LARP_PIPELINE_PACK=1` default ON):** Win32 `CreateFileMappingW`/`MapViewOfFile` (`pipeline/pack.rs`) providing O(1) zero-syscall reads with BLAKE3-16 validation, crash-safe append-only writes, and automatic background migration from legacy loose `.blob` files.
+  - **Adaptive Per-Distance 8 GB VRAM Mip Governor (`LARP_VRAM_GOVERNOR=1` default ON):** Hooks camera-distance `stream_band` (`cardmem.rs` + `apps/larp/src/hooks.rs`) with 4-tier VRAM pressure + 128 MiB hysteresis — keeps nearest textures (`band 3`) sharp in Comfort/Warm tiers while shedding distant mips first to prevent Shared RAM spill.
+  - **HDR NaN/Inf/Negative Sanitizer (`NIS_Scaler.h`):** Guards `NIS_HDR_MODE_LINEAR` against non-finite/negative night water-edge pixels (`#1816`/`#577` mitigation).
+  - **Telemetry v0.4 (`Larp-Antigravity-0.4.0`):** Dynamic `nvml.dll` sensors (`nvml.rs`: temp/power/clock/throttle), Win32 `GetProcessIoCounters` disk `io_mb_s`, LOD band distribution, BVH build/refit counts, XMA audio underruns, DirectStorage store throughput, queue submit stats, and Top-10 hotspot pipelines in `session_summary.json`.
+  - **Hardware Capability Probe (`capabilities.rs`) & RT Build Mode (`LARP_RT_BUILD_MODE`):** Live D3D12 feature checks (Raytracing Tier, Mesh Shader Tier, Enhanced Barriers, `nvngx_dlssd.dll`, NVML) + opt-in RT build hints (`default` | `fast_trace` | `fast_build`). *(Honest scope note: Full DLSS-RR G-Buffer hijack, SER `NvHitObject`, and OMM alpha-micromap baking remain long-term v2.0 research requiring proprietary render-graph reverse engineering.)*
+- **Checkout / Rollback:**
+  ```bash
+  git checkout v0.4
   ```
 
 ## Zero-Overhead Telemetry Module
@@ -67,7 +81,7 @@ Located in `crates/larp-gpu/src/telemetry.rs`, this module provides structured r
 
 ```bash
 # 1. Switch to the desired version
-git checkout v0.3   # or: git checkout v0.2 / v0.1
+git checkout v0.4   # or: git checkout v0.3 / v0.2 / v0.1
 
 # 2. Run telemetry & shader unit tests
 cargo test -p larp-gpu --lib telemetry

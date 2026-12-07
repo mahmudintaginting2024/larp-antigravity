@@ -1000,11 +1000,18 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
 #endif
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+            // Antigravity v0.4 HDR NaN/Inf/negative sanitizer (#1816/#577 mitigation):
+            // prevents night-time water-edge NaNs or negative linear pixels from blooming
+            // into neon RGB halos when sharpening is enabled.
+            op.x = (isnan(op.x) || isinf(op.x)) ? 0.0f : clamp(op.x, 0.0f, 65000.0f);
+            op.y = (isnan(op.y) || isinf(op.y)) ? 0.0f : clamp(op.y, 0.0f, 65000.0f);
+            op.z = (isnan(op.z) || isinf(op.z)) ? 0.0f : clamp(op.z, 0.0f, 65000.0f);
             const NVF kEps = 1e-4f * kHDRCompressionFactor * kHDRCompressionFactor;
-            NVF newY = p[2][2] + usmY;
+            const NVF safeUsmY = (isnan(usmY) || isinf(usmY)) ? 0.0f : usmY;
+            NVF newY = p[2][2] + safeUsmY;
             newY = max(newY, 0.0f);
-            const NVF oldY = p[2][2];
-            const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
+            const NVF oldY = max(p[2][2], 0.0f);
+            const NVF corr = clamp((newY * newY + kEps) / (oldY * oldY + kEps), 0.0f, 8.0f);
             op.x *= corr;
             op.y *= corr;
             op.z *= corr;
