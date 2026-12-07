@@ -216,6 +216,21 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let (dx, dy) = take_motion(block as usize);
     if dx == 0 && dy == 0 {
+        // Keep the follow camera's idle auto-center timer refreshed while inside
+        // the configured hold window (e.g. 4.5 s in `auto` mode, or indefinitely in `off`),
+        // without injecting any rotation delta (`dh`/`dp` stay untouched).
+        if crate::vehicle::mouse_hold_active() {
+            let _ = std::panic::catch_unwind(|| {
+                let base = BASE.load(Ordering::Relaxed);
+                if base != 0 {
+                    // SAFETY: `block` is the live `LookInputBlock` and `ENGINE_TIME_MS` is in `.data`.
+                    unsafe {
+                        let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+                        (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+                    }
+                }
+            });
+        }
         return;
     }
     let _ = std::panic::catch_unwind(|| {

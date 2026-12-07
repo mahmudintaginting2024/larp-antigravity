@@ -1124,6 +1124,14 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        let auto_center_delay = custom
+            .get("vehicle_auto_center_delay")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_VEHICLE_AUTO_CENTER_DELAY"))
+            .unwrap_or(crate::vehicle::DEFAULT_AUTO_CENTER_DELAY_SECS)
+            .clamp(0.5, 30.0);
+        crate::vehicle::set_auto_center_delay_secs(auto_center_delay);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);

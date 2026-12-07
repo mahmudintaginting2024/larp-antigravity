@@ -129,6 +129,16 @@
           "desc": "PC-style keyboard driving controls."
         },
         {
+          "name": "LARP_VEHICLE_AUTO_CENTER",
+          "value": "auto",
+          "desc": "Holds mouse camera free for LARP_VEHICLE_AUTO_CENTER_DELAY seconds before re-centering (F8 cycles auto/off/on)."
+        },
+        {
+          "name": "LARP_VEHICLE_AUTO_CENTER_DELAY",
+          "value": "4.5",
+          "desc": "Camera idle hold delay in seconds (4.5s) before auto-centering in vehicles and on foot."
+        },
+        {
           "name": "LARP_PROMPTS",
           "value": "auto",
           "desc": "Automatically shows keyboard/mouse or controller prompts."

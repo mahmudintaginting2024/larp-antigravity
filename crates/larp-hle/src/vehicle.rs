@@ -57,9 +57,12 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 /// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
-/// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
-/// then let the title smoothly auto-center behind the vehicle.
-const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
+/// Default hold window (seconds) for `vehicle_auto_center = auto` (configurable
+/// via `vehicle_auto_center_delay` in `controls.ini` or `LARP_VEHICLE_AUTO_CENTER_DELAY`).
+pub const DEFAULT_AUTO_CENTER_DELAY_SECS: f32 = 4.5;
+const MIN_AUTO_CENTER_DELAY_SECS: f32 = 0.5;
+const MAX_AUTO_CENTER_DELAY_SECS: f32 = 30.0;
+const DEFAULT_AUTO_CENTER_DELAY_US: u64 = 4_500_000;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -94,6 +97,7 @@ static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static AUTO_CENTER_IDLE_DELAY_US: AtomicU64 = AtomicU64::new(DEFAULT_AUTO_CENTER_DELAY_US);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -101,13 +105,47 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-/// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
+/// Sets the camera idle hold delay (in seconds, clamped 0.5..=30.0) used by
+/// `vehicle_auto_center = auto` (both vehicle and on-foot direct mouse camera).
+pub fn set_auto_center_delay_secs(secs: f32) {
+    let clamped = if secs.is_finite() {
+        secs.clamp(MIN_AUTO_CENTER_DELAY_SECS, MAX_AUTO_CENTER_DELAY_SECS)
+    } else {
+        DEFAULT_AUTO_CENTER_DELAY_SECS
+    };
+    let us = (f64::from(clamped) * 1_000_000.0).round() as u64;
+    AUTO_CENTER_IDLE_DELAY_US.store(us, Ordering::Release);
+}
+
+/// Current configured camera auto-center idle delay in microseconds.
+pub fn auto_center_delay_us() -> u64 {
+    AUTO_CENTER_IDLE_DELAY_US.load(Ordering::Acquire)
+}
+
+/// Current configured camera auto-center idle delay in seconds.
+pub fn auto_center_delay_secs() -> f32 {
+    auto_center_delay_us() as f32 / 1_000_000.0
+}
+
+/// Records live mouse motion for `vehicle_auto_center = auto` (configurable hold).
 pub fn note_mouse_motion() {
-    if AC_HOOKED.load(Ordering::Relaxed)
+    if (AC_HOOKED.load(Ordering::Relaxed) || crate::mousehook::active())
         && AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8
     {
         LAST_MOUSE_MOVE_US.store(now_us(), Ordering::Relaxed);
     }
+}
+
+/// Whether the camera should currently stay held where the player aimed it
+/// (either `vehicle_auto_center = off`, or `auto` within the configured hold window).
+pub fn mouse_hold_active() -> bool {
+    let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
+    should_bypass_auto_center_at(
+        mode,
+        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+        now_us(),
+        auto_center_delay_us(),
+    )
 }
 
 /// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
@@ -115,19 +153,18 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64, delay_us: u64) -> bool {
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
         AutoCenterMode::Auto => {
-            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
+            last_move_us != 0 && now.saturating_sub(last_move_us) < delay_us
         }
     }
 }
 
 fn should_bypass_auto_center() -> bool {
-    let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    mouse_hold_active()
 }
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
@@ -248,6 +285,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
             AC_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 mode = mode.as_str(),
+                delay_secs = auto_center_delay_secs(),
                 "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on)"
             );
         }
@@ -709,23 +747,35 @@ mod tests {
     }
 
     #[test]
-    fn auto_center_mode_delays_for_1_5s_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+    fn auto_center_mode_delays_for_configurable_duration_and_cycles() {
+        let d45 = DEFAULT_AUTO_CENTER_DELAY_US;
+        assert_eq!(d45, 4_500_000);
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200, d45));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000, d45));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
-        // Within 1.5 s of mouse motion -> hold camera free.
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000, d45));
+        // Within 4.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_499_999
+            5_499_999,
+            d45
         ));
-        // At/after 1.5 s idle -> smoothly auto-center.
+        // At/after 4.5 s idle -> smoothly auto-center.
         assert!(!should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_500_000
+            5_500_000,
+            d45
         ));
+        // Custom delay clamping & conversion.
+        set_auto_center_delay_secs(6.0);
+        assert_eq!(auto_center_delay_us(), 6_000_000);
+        set_auto_center_delay_secs(0.1);
+        assert_eq!(auto_center_delay_us(), 500_000);
+        set_auto_center_delay_secs(DEFAULT_AUTO_CENTER_DELAY_SECS);
+        assert_eq!(auto_center_delay_us(), DEFAULT_AUTO_CENTER_DELAY_US);
+
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);

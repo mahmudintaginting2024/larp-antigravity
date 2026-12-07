@@ -685,7 +685,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         .to_owned(),
         ControlRow::VehicleAutoCenter => match idx {
             0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
+            1 => format!("auto ({:.1}s)", crate::vehicle::auto_center_delay_secs()),
             _ => "on".to_owned(),
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
@@ -1066,7 +1066,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Vehicle auto-center",
             match mouse::vehicle_auto_center_mode() {
                 mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
+                mouse::AutoCenterMode::Auto => format!("auto ({:.1}s)", crate::vehicle::auto_center_delay_secs()),
                 mouse::AutoCenterMode::On => "on".to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
