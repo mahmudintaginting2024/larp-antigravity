@@ -1,3 +1,32 @@
-/target
-**/*.rs.bk
+﻿/target
 /vendor
+**/*.rs.bk
+*.bak
+
+# Environment files, secrets, keys, and local credentials
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret
+secrets.*
+credentials.json
+
+# Runtime logs, telemetry outputs, caches, and user saves
+*.log
+telemetry.jsonl
+session_summary.json
+logs/
+cache/
+data/
+
+# Compiled binaries and user-supplied game assets (never commit)
+*.exe
+*.dll
+*.pdb
+*.rpf
+*.xex
+*.xvd
