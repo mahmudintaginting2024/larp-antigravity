@@ -126,6 +126,7 @@ mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
+mod telemetry;
 mod texture;
 mod titleviews;
 pub mod planes;

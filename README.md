@@ -1,3 +1,5 @@
+> **Larp - Antigravity Fork (`v0.1`, `v0.2` & `v0.3`):** Forked from [`larpcity/larp`](https://github.com/larpcity/larp) under `GPL-3.0-or-later` with zero-overhead telemetry (`telemetry.jsonl` / `session_summary.json`), 8 GB RTX 4060 balanced presets, and tagged version archives for rollback and study. See **[docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md)** for full details.
+
 # larp (Community Enhanced Fork)
 
 [![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)
