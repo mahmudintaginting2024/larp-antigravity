@@ -52,7 +52,7 @@
   git checkout v0.3
   ```
 
-### `v0.4` (Branch: `antigravity-v0.4` & `main`, Tag: `v0.4`)
+### `v0.4` (Branch: `antigravity-v0.4`, Tag: `v0.4`)
 - **Base Commit:** Built cleanly atop `v0.3` (`larpcity/larp` CNF `v1.2.4` @ `709f863`, **`Cache: NONE`** — zero shader/pipeline cache invalidation when upgrading from `v0.2`/`v0.3`).
 - **Blueprint Realization (All 6 Remaining Architecture Items):**
   - **True Async Compute Queue (`LARP_ASYNC_COMPUTE=1`, opt-in):** Dedicated hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`queues.rs`), separate compute command allocators (`allocators.rs`) & idle compute list pool (`list.rs`), plus automatic D3D12 enhanced barrier sanitization (`barriers.rs`) stripping graphics-only sync/access/layout states.
@@ -64,6 +64,31 @@
 - **Checkout / Rollback:**
   ```bash
   git checkout v0.4
+  ```
+
+### `v0.5` (Branch: `antigravity-v0.5` & `main`, Tag: `v0.5`)
+- **Base Commit:** Built atop `v0.4` (`larpcity/larp` CNF `v1.2.4` @ `709f863`, **`Cache: FULL 1×`** — triggers one automatic shader/pipeline cache rebuild on first launch due to `PR #2811`, `PR #2187`, and `PR #3251`).
+- **Permanent Interior Black-Flicker Fix (Fase 5.2 — `#433` / `#1938` / `#2637`):**
+  - **PR `#2811` (Primary Fix):** Adds a host-supplied dynamic-zero dword (`USER_ZERO`) to every graphics-stage user-data row read on Windows NVIDIA hosts, eliminating NVIDIA's stale constant `cbufferLoadLegacy` mesh-shader pixel pipeline bug with **zero FPS loss**.
+  - **PR `#2187` (`slotfree` + `t255` `SFENCE` Guard):** Holds freed buffer and non-registry view slots in `slotfree` until GPU work completes, preserves null descriptor kinds, writes `SLOT_STRIDE_CBV` to `t255`, guards `ResourceHeap` buffer loads against null/texture slots, and orders write-combined stores with hardware `SFENCE` (`wc_store_fence`).
+  - **PR `#3196` & `#3033`:** Converts lingering sampler records in recycled view heaps to null views (fixes AMD `amdxc64.dll` fault) and retains `FenceRef` across `Held`/`Late` fence waits & signals (prevents fence UAF).
+  - **PR `#2665` (`LARP_SETTLE_AT_PRESENT=0`):** Opt-in safety fallback settling flights at present (default OFF / 0 overhead, listed in `RUNTIME_ONLY` so toggling preserves the warm manifest).
+  - **PR `#3251` (SSR 4×4 Square Fix):** Reciprocal rounding correction (`v_rcp_f32`) so SSR reflections stop quantizing into 4×4 squares.
+- **Visual Clarity, Ray Tracing, CPU/GPU Overlap & 8 GB VRAM Stability (Fase 5.1 + 5.1-r2):**
+  - **Opt-in DLSS Ray Reconstruction (`LARP_RR=1`, `PR #930` + anti-`#2561` clamp):** Full `NGX_FEATURE_SUPER_SAMPLING_DENOISING` integration with G-buffer MRT extraction, synthetic HDR reactive mask, and specular `f0sq` / hit-distance clamps (requires `bin/dlss/nvngx_dlssd.dll`).
+  - **PR `#2814` Split BVH Build (`LARP_RT_STATIC_FAST_TRACE=1`):** Upgrades static non-updateable BLASes to `PREFER_FAST_TRACE` while keeping dynamic TLAS and updateable/refit BLASes on `PREFER_FAST_BUILD` for faster foliage/urban frames.
+  - **Hybrid BCPack AVX2 SIMD (`PR #1881`) & DirectStorage Scratch Reuse (`PR #1544`):** Faster asset streaming decompression with reduced allocation churn.
+  - **CPU-GPU Overlap & Descriptor Throughput (`PR #2606`, `#3043`, `#3326`, `#2640`, `#1864`, `#2478`, `#1209`):** Draw scratch reuse & bind early-exit, zero-clone `ExecuteIndirect`, `sendprep.rs` CPU-GPU overlap, and O(ended) descriptor slot sweeping (safely gated with `slotfree`).
+  - **Anti-Outline & Exact 16:9 Grid (`PR #1416`, `LARP_CLEAN_RENDER_GRID=1`, visibility-buffer NaN fixes):** IEEE-754 `asuint` NaN sanitizer in `NIS_Scaler.h` + `dlss.rs` scalar sanitizer, visibility-buffer NaN fixes (`b96880482a17f632`, `c4183d3cbee28e8e`), and exact 16:9 render grid (`1024×576` Balanced) eliminating sunset purple/blue water-edge halos (`#1269`/`#1816`).
+  - **WDDM-Aware Shared-Spill VRAM Governor v0.5 & AMD 4 GiB Guard (`f5642cc`):** Accounts for Windows ~1 GB `NON_LOCAL` baseline (`UPLOAD`/`READBACK`) in `cardmem.rs`/`mips.rs`/`telemetry.rs`, auto-evicts kept mips under real spill, adds `byteviews.rs` 4 GiB saturation & null SRV guard, full NVML throttle bitmask decode, and DXR 1.2 + SER probe.
+- **PC Keyboard & Mouse Controls (`5e7f1b6`):**
+  - Classic PC `controls.ini` profile with `R = right_stick_drag` (trunk/car-theft puzzle drag) and configurable **4.5 s** camera auto-center idle hold (`LARP_VEHICLE_AUTO_CENTER=auto`, `LARP_VEHICLE_AUTO_CENTER_DELAY=4.5`) for both vehicles and on-foot (`F8` cycle).
+- **Updated `v0.5` 60-FPS Cap Presets (`docs/presets/`):**
+  - [`docs/presets/americaslauncher-v0.5-nvidia.json`](presets/americaslauncher-v0.5-nvidia.json) & [`docs/presets/americaslauncher-v0.5-amd.json`](presets/americaslauncher-v0.5-amd.json) (`LARP_FRAME_RATE=60`, `LARP_UPSCALER_SCALE=balanced`, `LARP_CLEAN_RENDER_GRID=1`, `LARP_RT_STATIC_FAST_TRACE=1`, `LARP_SETTLE_AT_PRESENT=0`).
+- **Telemetry:** `Larp-Antigravity-0.5.0`.
+- **Checkout / Rollback:**
+  ```bash
+  git checkout v0.5
   ```
 
 ## Zero-Overhead Telemetry Module
@@ -81,7 +106,7 @@ Located in `crates/larp-gpu/src/telemetry.rs`, this module provides structured r
 
 ```bash
 # 1. Switch to the desired version
-git checkout v0.4   # or: git checkout v0.3 / v0.2 / v0.1
+git checkout v0.5   # or: git checkout v0.4 / v0.3 / v0.2 / v0.1
 
 # 2. Run telemetry & shader unit tests
 cargo test -p larp-gpu --lib telemetry

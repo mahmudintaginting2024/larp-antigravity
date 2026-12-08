@@ -135,8 +135,8 @@
         },
         {
           "name": "LARP_FRAME_RATE",
-          "value": "40",
-          "desc": "40 FPS base frame target (up to 80 FPS displayed with 2x Frame Generation)."
+          "value": "60",
+          "desc": "60 FPS base frame target (up to 120 FPS displayed with 2x Frame Generation)."
         },
         {
           "name": "LARP_CONTROLS",
