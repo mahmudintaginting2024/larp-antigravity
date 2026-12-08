@@ -27,6 +27,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+pub(crate) mod sendprep;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -1225,6 +1227,58 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+}
+
+/// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
+/// (`descriptor::forget`), only when no GPU flights are in flight (`!flying`)
+/// so no submitted command list can observe a nulled slot or released resource.
+fn sweep_ended_views(flying: bool, now: u64) {
+    static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    if should_sweep_ended_views(flying, ended_now, last_ended, now, last_ms) {
+        LAST_ENDED.store(ended_now, Ordering::Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
+        let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
+        if ended_n > 0 {
+            tracing::debug!(unmade_ended_slots = ended_n, "descriptor: unmade slots for ended views");
+        }
+    }
+}
+
+fn should_sweep_ended_views(flying: bool, ended_now: u64, last_ended: u64, now_ms: u64, last_ms: u64) -> bool {
+    !flying && ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+}
+
+#[cfg(test)]
+mod ended_views_sweep_tests {
+    use super::should_sweep_ended_views;
+
+    #[test]
+    fn ended_views_sweep_respects_no_flight_gate_and_thresholds() {
+        // Gate directly on `!flying`: even if `late == false` (so `behind = late && flying`
+        // would be false), `flying == true` must still block sweeping.
+        for (late, flying) in [(false, true), (true, true)] {
+            let _behind = late && flying;
+            assert!(!should_sweep_ended_views(flying, 100, 0, 10_000, 0));
+        }
+
+        // No new ended views -> skip.
+        assert!(!should_sweep_ended_views(false, 10, 10, 10_000, 0));
+
+        // Under both 32-entry and 5s thresholds -> skip.
+        assert!(!should_sweep_ended_views(false, 41, 10, 5_999, 1_000));
+
+        // >= 32 ended views -> sweep immediately even before 5s.
+        assert!(should_sweep_ended_views(false, 42, 10, 1_500, 1_000));
+
+        // >= 5s elapsed is a no-flight retry interval only: still blocked while `flying == true`.
+        assert!(!should_sweep_ended_views(true, 11, 10, 6_000, 1_000));
+        // >= 5s elapsed with >= 1 ended view and `!flying` -> sweep.
+        assert!(should_sweep_ended_views(false, 11, 10, 6_000, 1_000));
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -10525,14 +10579,33 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.execute_late_locked(&mut submitted, lists, order, queue, after);
+    }
+
+    /// [`Host::execute_late`] with `self.submitted` already held by the caller
+    /// (used by [`sendprep::execute`] so a split submission's groups are planned
+    /// and sent atomically without interleaving from other submission paths).
+    pub(super) fn execute_late_locked(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit_locked(submitted, &runs, true, false, queue, after)
         };
-        let Some((submitted, sent)) = sent else {
+        let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
             return;
@@ -10590,7 +10663,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -10689,6 +10761,7 @@ impl Host {
         let now = now_ms();
         if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
             sweep();
+            sweep_ended_views(flying(), now);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }
@@ -10722,6 +10795,20 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
+        Some((submitted, sent))
+    }
+
+    fn submit_locked(
+        &self,
+        mut submitted: &mut [u64; 2],
+        runs: &[&HostList],
+        late: bool,
+        own: bool,
+        queue: usize,
+        after: [u64; 2],
+    ) -> Option<Sent> {
         let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -10738,7 +10825,6 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11219,7 +11305,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
             };
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -11410,11 +11496,8 @@ impl Host {
         if crate::host::late() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        // What waited for this submission goes once the submission lock is
-        // let go (the drops need no lock of ours, and no other submission
-        // need wait for them), and still before the caller hears that the
+        // What waited for this submission goes before the caller hears that the
         // submission is done.
-        drop(submitted);
         bury(this_submission);
         working(was_working);
         None

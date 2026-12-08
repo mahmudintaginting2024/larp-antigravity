@@ -230,9 +230,19 @@ static SHARED_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Lock-free LOD band distribution counters (`0 = furthest .. 3 = nearest`).
 static LOD_BAND_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Latest DXGI shared-GPU memory spill in bytes (updated once per frame in [`look`]).
+/// Latest DXGI non-local (Shared System RAM) GPU memory usage in bytes.
 pub(crate) fn shared_spill_bytes() -> u64 {
     SHARED_USED_BYTES.load(Relaxed)
+}
+
+/// True only when WDDM is genuinely spilling beyond normal D3D12 UPLOAD/READBACK
+/// non-local baseline (~900–1100 MiB on Windows 11): either dedicated VRAM is
+/// already at/above target alongside elevated non-local usage (`>= 1280 MiB`),
+/// or non-local usage spikes above `1664 MiB`.
+pub(crate) fn is_real_vram_spill(f: Figures, shared_used: u64) -> bool {
+    const SPILL_UNDER_PRESSURE: u64 = 1280 << 20;
+    const SPILL_EXTREME: u64 = 1664 << 20;
+    shared_used >= SPILL_EXTREME || (f.used >= f.target() && shared_used >= SPILL_UNDER_PRESSURE)
 }
 
 /// Whether the Adaptive Per-Distance 8 GB VRAM Governor (`LARP_VRAM_GOVERNOR`)
@@ -260,19 +270,29 @@ fn next_governor_tier(prev: u64, f: Figures, shared_used: u64) -> u64 {
     let warm_hi = target.saturating_sub(384 << 20);
     let warm_lo = target.saturating_sub(512 << 20);
 
-    // Shared-Spill-Aware escalation (v0.5): WDDM can spill buffers to Shared System RAM
-    // even while local `used` sits slightly below `budget`. Escalate immediately on spill!
-    const SHARED_EMERG_HI: u64 = 512 << 20;
-    const SHARED_EMERG_LO: u64 = 384 << 20;
-    const SHARED_PRESS_HI: u64 = 128 << 20;
-    const SHARED_PRESS_LO: u64 = 64 << 20;
+    // WDDM-Baseline-Aware Shared-Spill escalation (v0.5-rc2):
+    // Windows DXGI QueryVideoMemoryInfo(NON_LOCAL) always includes ~900–1100 MiB of
+    // normal D3D12 UPLOAD/READBACK/staging buffers even when dedicated VRAM has >1.4 GB free.
+    // Only escalate on shared_used when dedicated VRAM is actually near target (>= target
+    // and shared >= 1280 MiB -> Tier 2, >= 1664 MiB -> Tier 3) or shared spikes extremely
+    // above WDDM baseline (>= 1792 MiB -> Tier 3).
+    const SHARED_PRESS_HI: u64 = 1280 << 20;
+    const SHARED_PRESS_LO: u64 = 1152 << 20;
+    const SHARED_EMERG_HI: u64 = 1792 << 20;
+    const SHARED_EMERG_LO: u64 = 1536 << 20;
+    const SHARED_WITH_LOCAL_EMERG: u64 = 1536 << 20;
 
-    if used >= emergency_hi || shared_used >= SHARED_EMERG_HI {
+    if used >= emergency_hi
+        || shared_used >= SHARED_EMERG_HI
+        || (used >= target && shared_used >= SHARED_WITH_LOCAL_EMERG)
+    {
         return 3;
     }
-    let spill_floor = if prev == 3 && shared_used >= SHARED_EMERG_LO {
+    let spill_floor = if prev == 3 && shared_used >= SHARED_EMERG_LO && used >= pressure_lo {
         3
-    } else if shared_used >= SHARED_PRESS_HI || (prev >= 2 && shared_used >= SHARED_PRESS_LO) {
+    } else if used >= target && shared_used >= SHARED_PRESS_HI {
+        2
+    } else if prev >= 2 && used >= pressure_lo && shared_used >= SHARED_PRESS_LO {
         2
     } else {
         0
@@ -554,10 +574,15 @@ mod governor_tests {
         assert_eq!(next_governor_tier(2, f(5920), 0), 2);
         // Crossing 6220 MB (budget - 180 MB) enters Emergency
         assert_eq!(next_governor_tier(2, f(6220), 0), 3);
-        // Shared-Spill-Aware escalation even when local VRAM looks comfortable (5200 MB)
-        assert_eq!(next_governor_tier(0, f(5200), 140 << 20), 2);
-        assert_eq!(next_governor_tier(2, f(5200), 80 << 20), 2);
-        assert_eq!(next_governor_tier(2, f(5200), 40 << 20), 0);
-        assert_eq!(next_governor_tier(0, f(5200), 600 << 20), 3);
+        // Normal Windows WDDM UPLOAD/READBACK non-local baseline (~1020 MB) must NOT
+        // lock Comfort/Warm VRAM (5200 MB of 6400 MB) into Tier 2/3.
+        assert_eq!(next_governor_tier(0, f(5200), 1020 << 20), 0);
+        assert!(!is_real_vram_spill(f(5200), 1020 << 20));
+        // Real spill: local >= target (6010 MB) + shared >= 1536 MB -> Tier 3 Emergency.
+        assert_eq!(next_governor_tier(0, f(6010), 1550 << 20), 3);
+        assert!(is_real_vram_spill(f(6010), 1300 << 20));
+        // Extreme shared spike (>= 1792 MB) escalates to Tier 3 regardless of local.
+        assert_eq!(next_governor_tier(0, f(5200), 1800 << 20), 3);
+        assert!(is_real_vram_spill(f(5200), 1700 << 20));
     }
 }

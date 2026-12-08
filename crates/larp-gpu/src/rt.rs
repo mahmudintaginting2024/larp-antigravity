@@ -2651,9 +2651,10 @@ pub(crate) fn build_mode_name() -> &'static str {
 }
 
 /// `LARP_RT_STATIC_FAST_TRACE`: default ON (`1`) in Antigravity v0.5.
-/// When `LARP_RT_BUILD_MODE=default`, automatically upgrades static
-/// non-updateable BLASes to `PREFER_FAST_TRACE` (better RTX Ada traversal)
-/// while keeping dynamic TLASes and updateable BLASes fast-build.
+/// When `LARP_RT_BUILD_MODE=default`, splits RT build hints cleanly (PR #2814):
+/// - Static non-updateable BLASes -> `PREFER_FAST_TRACE` (best ray traversal on RTX Ada)
+/// - Dynamic TLASes & updateable/refittable BLASes -> `PREFER_FAST_BUILD`
+///   (cuts per-frame GPU build/refit time across ~25 BVH ops/frame on dense foliage).
 pub(crate) fn static_fast_trace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2676,8 +2677,12 @@ fn tuned_build_flags_for(top: bool, flags: u32, mode: &str, static_fast_trace: b
     match mode {
         "fast_trace" => (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE,
         "fast_build" => (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD,
-        _ if static_fast_trace && !top && (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 => {
-            (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+        _ if static_fast_trace => {
+            if !top && (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
+                (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+            } else {
+                (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+            }
         }
         _ => flags,
     }
@@ -5276,16 +5281,17 @@ mod live_parts_tests {
         let static_blas = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", true);
         assert_eq!(static_blas, FAST_TRACE | ALLOW_COMPACT);
 
-        // Dynamic/updateable BLAS -> untouched (stays FAST_BUILD | ALLOW_UPDATE).
-        let dyn_blas = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_UPDATE, "default", true);
+        // Dynamic/updateable BLAS with FAST_TRACE -> switches to FAST_BUILD, preserves ALLOW_UPDATE (PR #2814).
+        let dyn_blas = super::tuned_build_flags_for(false, FAST_TRACE | ALLOW_UPDATE, "default", true);
         assert_eq!(dyn_blas, FAST_BUILD | ALLOW_UPDATE);
 
-        // Top-level TLAS -> untouched (stays FAST_BUILD).
-        let tlas = super::tuned_build_flags_for(true, FAST_BUILD, "default", true);
+        // Top-level TLAS with FAST_TRACE -> switches to FAST_BUILD (PR #2814).
+        let tlas = super::tuned_build_flags_for(true, FAST_TRACE, "default", true);
         assert_eq!(tlas, FAST_BUILD);
 
-        // Disabled -> static BLAS untouched.
+        // Disabled -> leaves title flags untouched.
         let disabled = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", false);
         assert_eq!(disabled, FAST_BUILD | ALLOW_COMPACT);
+        assert_eq!(super::tuned_build_flags_for(true, FAST_TRACE, "default", false), FAST_TRACE);
     }
 }

@@ -90,8 +90,8 @@
         },
         {
           "name": "LARP_UPSCALER_SCALE",
-          "value": "quality",
-          "desc": "DLSS Quality (2/3 scale) on 1920x1080 = exact 1280x720 internal resolution."
+          "value": "balanced",
+          "desc": "DLSS Balanced on 1920x1080 with LARP_CLEAN_RENDER_GRID=1 = exact 16:9 1024x576 (-36% pixel/RT load vs 720p & eliminates 1280x720 #1269/#1816 water-edge halo)."
         },
         {
           "name": "LARP_FRAME_GENERATION",

@@ -1700,8 +1700,9 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        // v0.5 Shared-Spill-Aware eviction: drop unused kept mips immediately when WDDM spills >= 128 MiB.
-        if crate::cardmem::shared_spill_bytes() >= (128 << 20) {
+        // v0.5-rc2 WDDM-baseline-aware eviction: drop unused kept mips only on real VRAM spill
+        // (not normal ~1 GB D3D12 UPLOAD/READBACK non-local memory when dedicated VRAM has headroom).
+        if crate::cardmem::is_real_vram_spill(f, crate::cardmem::shared_spill_bytes()) {
             self.limit = 0;
         } else {
             self.limit = kept_limit(f.target(), kept_cap());

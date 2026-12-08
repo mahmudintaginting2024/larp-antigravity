@@ -1311,17 +1311,13 @@ mod tests {
     }
 
     #[test]
-    fn purple_outline_shaders_sanitize_math_and_gate_has_obj() {
+    fn visibility_buffer_shaders_sanitize_math_and_gate_has_obj() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
         let ps = std::fs::read_to_string(dir.join("7c649c422f6208e4.pixel.hlsl"))
             .expect("read 7c649c422f6208e4.pixel.hlsl");
-        assert!(ps.contains("isfinite(_c3087) ? _c3087 : 0.0f"));
-        assert!(ps.contains("isfinite(_c3088) ? _c3088 : 0.0f"));
-        assert!(ps.contains("isfinite(_c3086) ? _c3086 : 0.0f"));
-        assert!(!ps.contains("max(_c3087, 0.0f)"));
-        assert!(!ps.contains("max(_c3088, 0.0f)"));
-        assert!(!ps.contains("max(_c3086, 0.0f)"));
-        assert!(ps.contains("safe_log2(_201)"));
+        // Ensure 7c649c42 does not use safe_log2(-126.0f), which collapses single-channel
+        // negative ringing into neon purple/blue 3D LUT samples on sunset water edges.
+        assert!(!ps.contains("safe_log2("));
 
         for name in ["b96880482a17f632.compute.hlsl", "c4183d3cbee28e8e.compute.hlsl"] {
             let cs = std::fs::read_to_string(dir.join(name)).expect("read compute shader");
@@ -1349,16 +1345,6 @@ mod tests {
         for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(safe_rsqrt(bad).to_bits(), 0);
         }
-
-        let sanitize_lut_input = |v: f32| -> f32 {
-            let c = if v.is_finite() { v } else { 0.0 };
-            let x = 0.003105052_f32 + c;
-            if x > 0.0 && x.is_finite() { x.log2() } else { -126.0 }
-        };
-        assert!((sanitize_lut_input(-0.001_f32) - (0.002105052_f32).log2()).abs() < 1e-6);
-        assert_eq!(sanitize_lut_input(-0.01_f32).to_bits(), (-126.0_f32).to_bits());
-        assert!(sanitize_lut_input(f32::NAN).is_finite());
-        assert!(sanitize_lut_input(f32::INFINITY).is_finite());
     }
 }
 

@@ -80,8 +80,8 @@
         },
         {
           "name": "LARP_UPSCALER_SCALE",
-          "value": "quality",
-          "desc": "FSR Quality (2/3 scale) on 1080p = exact 1280x720 internal resolution."
+          "value": "balanced",
+          "desc": "FSR Balanced on 1080p with LARP_CLEAN_RENDER_GRID=1 = exact 16:9 1024x576 (-36% GPU load & avoids 1280x720 #1269/#1816 water-edge halo)."
         },
         {
           "name": "LARP_FRAME_GENERATION",
