@@ -17,11 +17,14 @@ const NVML_CLOCK_GRAPHICS: u32 = 0;
 
 // NVML clocks throttle reason bitmasks (nvml.h).
 const THROTTLE_GPU_IDLE: u64 = 0x0000_0000_0000_0001;
+const THROTTLE_APPLICATIONS_CLOCKS: u64 = 0x0000_0000_0000_0002;
 const THROTTLE_SW_POWER_CAP: u64 = 0x0000_0000_0000_0004;
 const THROTTLE_HW_SLOWDOWN: u64 = 0x0000_0000_0000_0008;
+const THROTTLE_SYNC_BOOST: u64 = 0x0000_0000_0000_0010;
 const THROTTLE_SW_THERMAL: u64 = 0x0000_0000_0000_0020;
 const THROTTLE_HW_THERMAL: u64 = 0x0000_0000_0000_0040;
 const THROTTLE_HW_POWER_BRAKE: u64 = 0x0000_0000_0000_0080;
+const THROTTLE_DISPLAY_CLOCK: u64 = 0x0000_0000_0000_0100;
 
 type NvmlDevice = *mut c_void;
 
@@ -119,12 +122,18 @@ pub(crate) fn classify_throttle(reasons: u64) -> &'static str {
         "power"
     } else if reasons & THROTTLE_HW_SLOWDOWN != 0 {
         "hw_slowdown"
+    } else if reasons & THROTTLE_SYNC_BOOST != 0 {
+        "sync_boost"
+    } else if reasons & THROTTLE_APPLICATIONS_CLOCKS != 0 {
+        "app_clocks"
+    } else if reasons & THROTTLE_DISPLAY_CLOCK != 0 {
+        "display_clock"
     } else if reasons & THROTTLE_GPU_IDLE != 0 {
         "idle"
     } else if reasons == 0 {
         "none"
     } else {
-        "other"
+        "vrel_or_other"
     }
 }
 

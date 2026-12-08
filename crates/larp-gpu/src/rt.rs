@@ -2650,16 +2650,41 @@ pub(crate) fn build_mode_name() -> &'static str {
     })
 }
 
-fn tuned_build_flags(flags: u32) -> u32 {
+/// `LARP_RT_STATIC_FAST_TRACE`: default ON (`1`) in Antigravity v0.5.
+/// When `LARP_RT_BUILD_MODE=default`, automatically upgrades static
+/// non-updateable BLASes to `PREFER_FAST_TRACE` (better RTX Ada traversal)
+/// while keeping dynamic TLASes and updateable BLASes fast-build.
+pub(crate) fn static_fast_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RT_STATIC_FAST_TRACE").ok().is_none_or(|v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+        })
+    })
+}
+
+fn tuned_build_flags_for(top: bool, flags: u32, mode: &str, static_fast_trace: bool) -> u32 {
     const PREFER_FAST_TRACE: u32 =
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
     const PREFER_FAST_BUILD: u32 =
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
-    match build_mode_name() {
+    const ALLOW_UPDATE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const PERFORM_UPDATE: u32 =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    match mode {
         "fast_trace" => (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE,
         "fast_build" => (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD,
+        _ if static_fast_trace && !top && (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 => {
+            (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+        }
         _ => flags,
     }
+}
+
+fn tuned_build_flags(top: bool, flags: u32) -> u32 {
+    tuned_build_flags_for(top, flags, build_mode_name(), static_fast_trace_enabled())
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -2671,7 +2696,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-    let flags = tuned_build_flags(flags);
+    let flags = tuned_build_flags(top, flags);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3490,7 +3515,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let is_refit = (desc.Inputs.Flags.0 as u32
                 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32)
                 != 0;
-            crate::telemetry::record_bvh_build(u64::from(desc.Inputs.NumDescs), is_refit);
+            let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            crate::telemetry::record_bvh_build(u64::from(desc.Inputs.NumDescs), is_refit, is_top);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
@@ -5227,5 +5253,39 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn static_fast_trace_upgrades_static_blas_only_and_preserves_tlas_and_updates() {
+        use super::{
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        };
+        const FAST_TRACE: u32 =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        const FAST_BUILD: u32 =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        const ALLOW_UPDATE: u32 =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        const ALLOW_COMPACT: u32 =
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+        // Static BLAS with FAST_BUILD + ALLOW_COMPACT -> switches to FAST_TRACE, preserves ALLOW_COMPACT.
+        let static_blas = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", true);
+        assert_eq!(static_blas, FAST_TRACE | ALLOW_COMPACT);
+
+        // Dynamic/updateable BLAS -> untouched (stays FAST_BUILD | ALLOW_UPDATE).
+        let dyn_blas = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_UPDATE, "default", true);
+        assert_eq!(dyn_blas, FAST_BUILD | ALLOW_UPDATE);
+
+        // Top-level TLAS -> untouched (stays FAST_BUILD).
+        let tlas = super::tuned_build_flags_for(true, FAST_BUILD, "default", true);
+        assert_eq!(tlas, FAST_BUILD);
+
+        // Disabled -> static BLAS untouched.
+        let disabled = super::tuned_build_flags_for(false, FAST_BUILD | ALLOW_COMPACT, "default", false);
+        assert_eq!(disabled, FAST_BUILD | ALLOW_COMPACT);
     }
 }

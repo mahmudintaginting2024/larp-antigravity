@@ -1700,7 +1700,12 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        // v0.5 Shared-Spill-Aware eviction: drop unused kept mips immediately when WDDM spills >= 128 MiB.
+        if crate::cardmem::shared_spill_bytes() >= (128 << 20) {
+            self.limit = 0;
+        } else {
+            self.limit = kept_limit(f.target(), kept_cap());
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());

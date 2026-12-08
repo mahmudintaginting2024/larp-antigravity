@@ -165,7 +165,10 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+    let vm = host.video_memory();
+    let shared_used = vm.map_or(0, |[_, _, _, su]| su);
+    SHARED_USED_BYTES.store(shared_used, Relaxed);
+    l.figures = vm.map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -178,7 +181,7 @@ fn look() -> (Option<Figures>, u64) {
         if f.used > f.target() {
             add(LOOKS_OVER, 1);
         }
-        update_governor_tier(f);
+        update_governor_tier(f, shared_used);
     }
     (l.figures, l.heaps)
 }
@@ -222,8 +225,15 @@ pub fn texture_drop() -> u32 {
 /// Adaptive Per-Distance 8 GB VRAM Mip Governor pressure tier:
 /// 0 = Comfort, 1 = Warm, 2 = Pressure, 3 = Emergency.
 static GOV_TIER: AtomicU64 = AtomicU64::new(0);
+/// Latest DXGI non-local (Shared System RAM) GPU memory usage in bytes.
+static SHARED_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Lock-free LOD band distribution counters (`0 = furthest .. 3 = nearest`).
 static LOD_BAND_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Latest DXGI shared-GPU memory spill in bytes (updated once per frame in [`look`]).
+pub(crate) fn shared_spill_bytes() -> u64 {
+    SHARED_USED_BYTES.load(Relaxed)
+}
 
 /// Whether the Adaptive Per-Distance 8 GB VRAM Governor (`LARP_VRAM_GOVERNOR`)
 /// is enabled. Default ON (`1`); set `LARP_VRAM_GOVERNOR=0` for legacy global drop.
@@ -240,7 +250,7 @@ pub fn vram_governor_enabled() -> bool {
     })
 }
 
-fn next_governor_tier(prev: u64, f: Figures) -> u64 {
+fn next_governor_tier(prev: u64, f: Figures, shared_used: u64) -> u64 {
     let target = f.target();
     let budget = f.budget;
     let used = f.used;
@@ -250,10 +260,24 @@ fn next_governor_tier(prev: u64, f: Figures) -> u64 {
     let warm_hi = target.saturating_sub(384 << 20);
     let warm_lo = target.saturating_sub(512 << 20);
 
-    if used >= emergency_hi {
+    // Shared-Spill-Aware escalation (v0.5): WDDM can spill buffers to Shared System RAM
+    // even while local `used` sits slightly below `budget`. Escalate immediately on spill!
+    const SHARED_EMERG_HI: u64 = 512 << 20;
+    const SHARED_EMERG_LO: u64 = 384 << 20;
+    const SHARED_PRESS_HI: u64 = 128 << 20;
+    const SHARED_PRESS_LO: u64 = 64 << 20;
+
+    if used >= emergency_hi || shared_used >= SHARED_EMERG_HI {
         return 3;
     }
-    match prev {
+    let spill_floor = if prev == 3 && shared_used >= SHARED_EMERG_LO {
+        3
+    } else if shared_used >= SHARED_PRESS_HI || (prev >= 2 && shared_used >= SHARED_PRESS_LO) {
+        2
+    } else {
+        0
+    };
+    let local_tier = match prev {
         3 => {
             if used < emergency_lo {
                 if used >= target { 2 } else if used >= warm_hi { 1 } else { 0 }
@@ -286,18 +310,20 @@ fn next_governor_tier(prev: u64, f: Figures) -> u64 {
                 0
             }
         }
-    }
+    };
+    local_tier.max(spill_floor)
 }
 
-fn update_governor_tier(f: Figures) {
+fn update_governor_tier(f: Figures, shared_used: u64) {
     let prev = GOV_TIER.load(Relaxed);
-    let next = next_governor_tier(prev, f);
+    let next = next_governor_tier(prev, f, shared_used);
     if next != prev {
         GOV_TIER.store(next, Relaxed);
         tracing::debug!(
             prev,
             next,
             used_mb = f.used >> 20,
+            shared_mb = shared_used >> 20,
             target_mb = f.target() >> 20,
             budget_mb = f.budget >> 20,
             "vram governor: pressure tier changed"
@@ -517,16 +543,21 @@ mod governor_tests {
         let f = |used_mb: u64| Figures { budget, system: budget, used: used_mb << 20 };
 
         // Enter Warm at 5650 MB (target - 350 MB >= target - 384 MB)
-        assert_eq!(next_governor_tier(0, f(5650)), 1);
+        assert_eq!(next_governor_tier(0, f(5650), 0), 1);
         // Dropping slightly to 5550 MB stays in Warm (hysteresis floor = 5488 MB)
-        assert_eq!(next_governor_tier(1, f(5550)), 1);
+        assert_eq!(next_governor_tier(1, f(5550), 0), 1);
         // Dropping below 5488 MB returns to Comfort
-        assert_eq!(next_governor_tier(1, f(5400)), 0);
+        assert_eq!(next_governor_tier(1, f(5400), 0), 0);
         // Crossing target (6010 MB) enters Pressure
-        assert_eq!(next_governor_tier(1, f(6010)), 2);
+        assert_eq!(next_governor_tier(1, f(6010), 0), 2);
         // Slight dip to 5920 MB stays in Pressure (hysteresis floor = 5872 MB)
-        assert_eq!(next_governor_tier(2, f(5920)), 2);
+        assert_eq!(next_governor_tier(2, f(5920), 0), 2);
         // Crossing 6220 MB (budget - 180 MB) enters Emergency
-        assert_eq!(next_governor_tier(2, f(6220)), 3);
+        assert_eq!(next_governor_tier(2, f(6220), 0), 3);
+        // Shared-Spill-Aware escalation even when local VRAM looks comfortable (5200 MB)
+        assert_eq!(next_governor_tier(0, f(5200), 140 << 20), 2);
+        assert_eq!(next_governor_tier(2, f(5200), 80 << 20), 2);
+        assert_eq!(next_governor_tier(2, f(5200), 40 << 20), 0);
+        assert_eq!(next_governor_tier(0, f(5200), 600 << 20), 3);
     }
 }

@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.4.0";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.5.0-rc1";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -24,6 +24,8 @@ const MAX_HOTSPOT_ENTRIES: usize = 256;
 // Lock-free atomic profiler counters updated across crates (0 FPS overhead).
 static BVH_BUILDS: AtomicU64 = AtomicU64::new(0);
 static BVH_REFITS: AtomicU64 = AtomicU64::new(0);
+static BVH_TLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
+static BVH_BLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
 static BVH_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_SERVED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -45,11 +47,16 @@ fn hotspots() -> &'static Mutex<HashMap<String, HotspotEntry>> {
 }
 
 /// Records an RT BVH build or refit call (lock-free atomic increment).
-pub(crate) fn record_bvh_build(instances: u64, is_refit: bool) {
+pub(crate) fn record_bvh_build(instances: u64, is_refit: bool, is_top_level: bool) {
     if is_refit {
         BVH_REFITS.fetch_add(1, Relaxed);
     } else {
         BVH_BUILDS.fetch_add(1, Relaxed);
+    }
+    if is_top_level {
+        BVH_TLAS_BUILDS.fetch_add(1, Relaxed);
+    } else {
+        BVH_BLAS_BUILDS.fetch_add(1, Relaxed);
     }
     BVH_INSTANCES.fetch_add(instances, Relaxed);
 }
@@ -292,6 +299,8 @@ impl SessionState {
         let (pack_hits, pack_misses, pack_entries) = crate::pipeline::pack::stats();
         let bvh_builds = BVH_BUILDS.load(Relaxed);
         let bvh_refits = BVH_REFITS.load(Relaxed);
+        let bvh_tlas_builds = BVH_TLAS_BUILDS.load(Relaxed);
+        let bvh_blas_builds = BVH_BLAS_BUILDS.load(Relaxed);
         let bvh_instances = BVH_INSTANCES.load(Relaxed);
         let audio_underruns = AUDIO_UNDERRUNS.load(Relaxed);
         let ds_hits = DSTORAGE_SERVED_HITS.load(Relaxed);
@@ -299,16 +308,19 @@ impl SessionState {
 
         let caps_json = match crate::capabilities::current() {
             Some(c) => format!(
-                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\"}}",
+                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{}}}",
                 c.raytracing_tier,
                 c.mesh_shader_tier,
                 c.enhanced_barriers,
+                c.dxr_1_2_ready,
+                c.ser_supported,
                 c.dlssd_dll_present,
                 c.nvml_available,
                 c.async_compute_enabled,
                 c.pipeline_pack_enabled,
                 c.vram_governor_enabled,
                 c.rt_build_mode,
+                c.rt_static_fast_trace,
             ),
             None => "null".to_owned(),
         };
@@ -351,6 +363,8 @@ impl SessionState {
                 "  \"vram_governor_tier\": {},\n",
                 "  \"bvh_builds\": {},\n",
                 "  \"bvh_refits\": {},\n",
+                "  \"bvh_tlas_builds\": {},\n",
+                "  \"bvh_blas_builds\": {},\n",
                 "  \"bvh_instances\": {},\n",
                 "  \"audio_underruns\": {},\n",
                 "  \"dstorage_store_hits\": {},\n",
@@ -383,6 +397,8 @@ impl SessionState {
             gov_tier,
             bvh_builds,
             bvh_refits,
+            bvh_tlas_builds,
+            bvh_blas_builds,
             bvh_instances,
             audio_underruns,
             ds_hits,
@@ -583,7 +599,7 @@ fn sender() -> Option<&'static SyncSender<TelemetryEvent>> {
         });
         match spawn {
             Ok(_) => {
-                tracing::info!(dir = %dir.display(), build = BUILD_LABEL, "telemetry v0.4: active (NVML + I/O + 8 profilers)");
+                tracing::info!(dir = %dir.display(), build = BUILD_LABEL, "telemetry v0.5: active (NVML + I/O + 8 profilers)");
                 Some(tx)
             }
             Err(_) => None,
@@ -650,12 +666,13 @@ mod tests {
             gpu_clock_mhz: Some(2415),
             gpu_throttle: "none",
         });
-        record_bvh_build(120, false);
+        record_bvh_build(120, false, true);
+        record_bvh_build(40, false, false);
         record_pipeline_hotspot("deadbeef1234", "compute", 14_200, false);
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.4.0\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.5.0-rc1\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -666,6 +683,8 @@ mod tests {
         assert!(summary.contains("\"pipeline_wait_stutters\": 5"));
         assert!(summary.contains("\"heaviest_draw_bucket\": \"urban_dense\""));
         assert!(summary.contains("\"peak_gpu_temp_c\": 74"));
+        assert!(summary.contains("\"bvh_tlas_builds\":"));
+        assert!(summary.contains("\"bvh_blas_builds\":"));
         assert!(summary.contains("\"top_hotspot_pipelines\": [{\"name\":\"deadbeef1234\""));
     }
 }

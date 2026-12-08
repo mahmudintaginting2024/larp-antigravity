@@ -251,12 +251,48 @@
 #define NVCLAMP(x) (x)
 #endif
 
+NVB isFiniteNVF(NVF v)
+{
+#if NIS_HLSL
+    // Inspect IEEE-754 exponent bits directly so fxc without /Gis does not elide isnan() on sampled texels.
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+#else
+    return !isnan(v) && !isinf(v);
+#endif
+}
+
+NVF sanitizeFiniteNonNeg(NVF v)
+{
+    return isFiniteNVF(v) ? clamp(v, NVF(0.0f), NVF(65504.0f)) : NVF(0.0f);
+}
+
+NVF sanitizeFiniteLinear(NVF v)
+{
+    return isFiniteNVF(v) ? clamp(v, NVF(-65504.0f), NVF(65504.0f)) : NVF(0.0f);
+}
+
+NVF sanitizeFiniteGain(NVF v)
+{
+    return isFiniteNVF(v) ? max(v, NVF(0.0f)) : NVF(1.0f);
+}
+
+NVF3 sanitizeLinearRGB(NVF3 rgba)
+{
+    return NVF3(sanitizeFiniteLinear(rgba.x), sanitizeFiniteLinear(rgba.y), sanitizeFiniteLinear(rgba.z));
+}
+
+NVF3 scaleAndClampLinearRGB(NVF3 rgba, NVF corr)
+{
+    return sanitizeLinearRGB(rgba * sanitizeFiniteGain(corr));
+}
+
 NVF getY(NVF3 rgba)
 {
 #if NIS_HDR_MODE == NIS_HDR_MODE_PQ
     return NVF(0.262f) * rgba.x + NVF(0.678f) * rgba.y + NVF(0.0593f) * rgba.z;
 #elif NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-    return sqrt(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z) * kHDRCompressionFactor;
+    rgba = sanitizeLinearRGB(rgba);
+    return sqrt(max(NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z, NVF(0.0f))) * kHDRCompressionFactor;
 #else
     return NVF(0.2126f) * rgba.x + NVF(0.7152f) * rgba.y + NVF(0.0722f) * rgba.z;
 #endif
@@ -795,13 +831,12 @@ void NVScaler(NVU2 blockIdx, NVU threadIdx)
 #endif
 
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
+            op.xyz = sanitizeLinearRGB(op.xyz);
             const NVF kEps = 1e-4f;
             const NVF kNorm = 1.0f / (NIS_SCALE_FLOAT * kHDRCompressionFactor);
-            const NVF opYN = max(opY, 0.0f) * kNorm;
-            const NVF corr = (opYN * opYN + kEps) / (max(getYLinear(NVF3(op.x, op.y, op.z)), 0.0f) + kEps);
-            op.x *= corr;
-            op.y *= corr;
-            op.z *= corr;
+            const NVF opYN = sanitizeFiniteNonNeg(opY) * kNorm;
+            const NVF corr = (opYN * opYN + kEps) / (max(getYLinear(NVF3(op.x, op.y, op.z)), NVF(0.0f)) + kEps);
+            op.xyz = scaleAndClampLinearRGB(op.xyz, corr);
 #else
             const NVF corr = opY * (1.0f / NIS_SCALE_FLOAT) - y;
             op.x += corr;
@@ -1000,21 +1035,12 @@ void NVSharpen(NVU2 blockIdx, NVU threadIdx)
             NVF4 op = NVTEX_SAMPLE(in_texture, samplerLinearClamp, coord);
 #endif
 #if NIS_HDR_MODE == NIS_HDR_MODE_LINEAR
-            // Antigravity v0.4 HDR NaN/Inf/negative sanitizer (#1816/#577 mitigation):
-            // prevents night-time water-edge NaNs or negative linear pixels from blooming
-            // into neon RGB halos when sharpening is enabled.
-            op.x = (isnan(op.x) || isinf(op.x)) ? 0.0f : clamp(op.x, 0.0f, 65000.0f);
-            op.y = (isnan(op.y) || isinf(op.y)) ? 0.0f : clamp(op.y, 0.0f, 65000.0f);
-            op.z = (isnan(op.z) || isinf(op.z)) ? 0.0f : clamp(op.z, 0.0f, 65000.0f);
+            op.xyz = sanitizeLinearRGB(op.xyz);
             const NVF kEps = 1e-4f * kHDRCompressionFactor * kHDRCompressionFactor;
-            const NVF safeUsmY = (isnan(usmY) || isinf(usmY)) ? 0.0f : usmY;
-            NVF newY = p[2][2] + safeUsmY;
-            newY = max(newY, 0.0f);
-            const NVF oldY = max(p[2][2], 0.0f);
-            const NVF corr = clamp((newY * newY + kEps) / (oldY * oldY + kEps), 0.0f, 8.0f);
-            op.x *= corr;
-            op.y *= corr;
-            op.z *= corr;
+            NVF newY = sanitizeFiniteNonNeg(p[2][2] + usmY);
+            const NVF oldY = sanitizeFiniteNonNeg(p[2][2]);
+            const NVF corr = (newY * newY + kEps) / (oldY * oldY + kEps);
+            op.xyz = scaleAndClampLinearRGB(op.xyz, corr);
 #else
             op.x += usmY;
             op.y += usmY;
