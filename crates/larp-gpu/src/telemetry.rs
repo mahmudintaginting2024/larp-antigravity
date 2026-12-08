@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.5.0-rc2";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.5.0";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -672,7 +672,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.5.0-rc2\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.5.0\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));

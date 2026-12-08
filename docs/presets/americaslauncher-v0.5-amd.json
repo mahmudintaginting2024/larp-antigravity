@@ -12,10 +12,10 @@
   "buildCommands": [],
   "exe": "bin\\larp.exe",
   "launchArgs": "run \"{gameExe}\" --execute",
-  "notes": "Larp - Antigravity v0.5 AMD RDNA safe preset: byteviews 4 GiB saturation & null SRV guard (f5642cc), FSR upscaler + FSR Frame Gen, Shared-Spill-Aware VRAM Governor v0.5, PR #2890 clustered deferred lighting PS, #577/#1416 outline fixes, Hybrid BCPack AVX2/SWAR, and classic keyboard/mouse 4.5s camera hold. Replace <RUNNER_DIR> with your extracted runner folder path.",
+  "notes": "Larp - Antigravity v0.5.0 (Fase 5.1 + 5.2) AMD RDNA safe preset: PR #3196 sampler-in-views amdxc64 fix, PR #2187 slotfree/t255 SFENCE guard, PR #3033 fence UAF fix, PR #3251 SSR reciprocal fix, byteviews 4 GiB saturation & null SRV guard (f5642cc), FSR upscaler + FSR Frame Gen, Shared-Spill-Aware VRAM Governor v0.5, #1416 outline fixes + exact 16:9 1024x576 balanced grid, Hybrid BCPack AVX2/SWAR, perf PRs #2606/#3043/#3326/#2640, and classic keyboard/mouse 4.5s camera hold. Replace <RUNNER_DIR> with your extracted runner folder path.",
   "recommended": {
     "amd": {
-      "summary": "Larp - Antigravity v0.5 for AMD RDNA2/RDNA3/RDNA4 GPUs: byteviews 4 GiB safety guard, FSR Quality + FSR 2x Frame Generation, Shared-Spill-Aware VRAM Governor, and classic keyboard/mouse controls.",
+      "summary": "Larp - Antigravity v0.5.0 for AMD RDNA2/RDNA3/RDNA4 GPUs: PR #3196/#2187/#3033 descriptor & fence safety, byteviews 4 GiB safety guard, SSR reciprocal fix (#3251), FSR Balanced (1024x576) + FSR 2x Frame Generation, Shared-Spill-Aware VRAM Governor, and classic keyboard/mouse controls.",
       "args": "--card-budget 6400 --stream-budget 2800",
       "env": [
         {
@@ -47,6 +47,11 @@
           "name": "LARP_RR",
           "value": "0",
           "desc": "DLSS Ray Reconstruction is NVIDIA-only; keep 0 on AMD GPUs."
+        },
+        {
+          "name": "LARP_SETTLE_AT_PRESENT",
+          "value": "0",
+          "desc": "Default 0. Opt-in diagnostic toggle (1) settles flights at present without invalidating warm manifest."
         },
         {
           "name": "LARP_DESCRIPTOR_STRIPES",

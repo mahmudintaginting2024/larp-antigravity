@@ -12,10 +12,10 @@
   "buildCommands": [],
   "exe": "bin\\larp.exe",
   "launchArgs": "run \"{gameExe}\" --execute",
-  "notes": "Larp - Antigravity v0.5 for NVIDIA RTX 40-series 8 GB GPUs: Opt-in DLSS Ray Reconstruction (LARP_RR=1, anti-#2561 specular clamp), BVH Static Fast-Trace (LARP_RT_STATIC_FAST_TRACE=1), Hybrid BCPack AVX2 SIMD (#1881) + DirectStorage scratch reuse (#1544), anti-outline fixes (#577/#1416 + LARP_CLEAN_RENDER_GRID=1), PR #2890 clustered deferred lighting PS (-24% GPU), Shared-Spill-Aware VRAM Governor v0.5 (LARP_KEPT_MIPS_MB=256), full NVML throttle decode, and classic keyboard/mouse 4.5s camera hold. Replace <RUNNER_DIR> with your extracted runner folder path.",
+  "notes": "Larp - Antigravity v0.5.0 (Fase 5.1 + 5.2) for NVIDIA RTX 40-series 8 GB GPUs: Permanent interior black-flicker fix (PR #2811 NVIDIA mesh-shader USER_ZERO + PR #2187 slotfree/t255 SFENCE guard + PR #3196/#3033 + opt-in LARP_SETTLE_AT_PRESENT=0), PR #3251 SSR 4x4 square reciprocal fix, opt-in DLSS Ray Reconstruction (LARP_RR=1, anti-#2561 specular clamp), PR #2814 BVH Static Fast-Trace (LARP_RT_STATIC_FAST_TRACE=1), Hybrid BCPack AVX2 SIMD (#1881) + DirectStorage scratch reuse (#1544), anti-outline fixes (#1416 + LARP_CLEAN_RENDER_GRID=1 + balanced 1024x576 exact 16:9), Shared-Spill-Aware VRAM Governor v0.5 (WDDM NON_LOCAL aware, LARP_KEPT_MIPS_MB=256), perf PRs #2606/#3043/#3326/#2640, full NVML throttle decode, and classic keyboard/mouse 4.5s camera hold. Replace <RUNNER_DIR> with your extracted runner folder path.",
   "recommended": {
     "nvidia": {
-      "summary": "Larp - Antigravity v0.5 for 8 GB NVIDIA RTX 40-series GPUs: Shared-Spill VRAM Governor v0.5, PR #2890 lighting PS, Hybrid BCPack AVX2, BVH Static Fast-Trace, #577/#1416 outline fixes, opt-in DLSS Ray Reconstruction (LARP_RR=1), 1080p + DLSS Quality (720p) + DLSS FG 2x + Reflex Boost, and classic keyboard/mouse 4.5s camera hold.",
+      "summary": "Larp - Antigravity v0.5.0 for 8 GB NVIDIA RTX 40-series GPUs: Permanent #433 interior black-flicker fix (#2811/#2187/#3196/#3033), SSR reciprocal fix (#3251), Shared-Spill VRAM Governor v0.5, Hybrid BCPack AVX2, PR #2814 BVH Static Fast-Trace, opt-in DLSS Ray Reconstruction (LARP_RR=1), 1080p + DLSS Balanced (exact 1024x576) + DLSS FG 2x + Reflex Boost, and classic keyboard/mouse 4.5s camera hold.",
       "args": "--card-budget 6400 --stream-budget 2800",
       "env": [
         {
@@ -52,6 +52,11 @@
           "name": "LARP_RR",
           "value": "0",
           "desc": "Set to 1 (or toggle in F10 menu) to enable DLSS Ray Reconstruction (requires bin/dlss/nvngx_dlssd.dll)."
+        },
+        {
+          "name": "LARP_SETTLE_AT_PRESENT",
+          "value": "0",
+          "desc": "Default 0 (PR #2811 + #2187 fix black flicker with 0 FPS loss). Optional fallback = 1 settles flights at present without invalidating warm manifest."
         },
         {
           "name": "LARP_NVIDIA_SHADOW_REPLACE",

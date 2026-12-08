@@ -37,6 +37,12 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Sentinel written into [`SLOT_STRIDES`] (`t255`) for a constant buffer view
+/// (`View::Constant`), distinguishing a genuine CBV from a non-buffer / null /
+/// texture slot (`0`) in shaders that index `ResourceHeap`. Fits inside
+/// [`VIEW_STRIDE_BITS`] so [`VIEW_INTEGER`] / [`VIEW_SIGNED`] stay clear and
+/// `slot_stride()` preserves it verbatim (real buffer strides are at most 2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
@@ -211,6 +217,15 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of root constants at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -1328,6 +1343,25 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn slot_stride_cbv_sentinel_is_distinct_from_null_and_flags() {
+        assert_ne!(SLOT_STRIDE_CBV, 0, "CBV sentinel must not collide with null/non-buffer (0)");
+        assert_eq!(
+            SLOT_STRIDE_CBV & VIEW_STRIDE_BITS,
+            SLOT_STRIDE_CBV,
+            "CBV sentinel must survive slot_stride() masking with VIEW_STRIDE_BITS"
+        );
+        assert_eq!(
+            SLOT_STRIDE_CBV & (VIEW_INTEGER | VIEW_SIGNED),
+            0,
+            "CBV sentinel must not overlap typed-buffer integer/signed flags"
+        );
+        assert!(
+            SLOT_STRIDE_CBV > 2048,
+            "CBV sentinel must exceed every valid D3D12 structured buffer stride"
+        );
     }
 }
 
