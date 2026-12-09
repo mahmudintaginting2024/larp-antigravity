@@ -79,15 +79,17 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped in Comfort tier (2.0 s).
 const IDLE_US: u64 = 2_000_000;
 /// Adaptive idle timeouts under Warm / Pressure / Emergency VRAM Governor tiers (Solusi 1.2).
+/// Tuned in v0.6-rc2 from 50-min live telemetry (raising Pressure 0.4s->0.75s & Emergency
+/// 0.25s->0.50s to eliminate 77% re-map thrashing at ~23 FPS).
 const IDLE_WARM_US: u64 = 1_000_000;
-const IDLE_PRESSURE_US: u64 = 400_000;
-const IDLE_EMERGENCY_US: u64 = 250_000;
+const IDLE_PRESSURE_US: u64 = 750_000;
+const IDLE_EMERGENCY_US: u64 = 500_000;
 /// If a chunk is unmapped and re-requested within this window, protect it against
 /// aggressive re-eviction (ISCA 2019 anti-thrashing hysteresis).
 const REMAP_COOLDOWN_US: u64 = 3_000_000;
-/// Per-submission batch cap for idle unmaps in Comfort..=Pressure tiers so
-/// `UpdateTileMappings` never spikes frame time; uncapped in Emergency (Tier 3).
+/// Per-submission batch caps for idle unmaps so `UpdateTileMappings` never spikes frame time.
 const MAX_IDLE_UNMAPS_PER_SEND: usize = 64;
+const MAX_IDLE_UNMAPS_EMERGENCY: usize = 128;
 
 /// Adaptive idle timeout in microseconds by VRAM Governor pressure tier.
 fn adaptive_idle_us(tier: u64, adaptive: bool) -> u64 {
@@ -103,23 +105,28 @@ fn adaptive_idle_us(tier: u64, adaptive: bool) -> u64 {
 }
 
 /// Effective idle timeout for an individual chunk, honoring anti-thrashing
-/// hysteresis except under Emergency (Tier 3) memory pressure.
+/// hysteresis across all tiers (`IDLE_US` in Tier 0..=2, `IDLE_WARM_US` 1.0s
+/// in Tier 3 Emergency so actively reused chunks stop ping-ponging).
 fn chunk_idle_timeout_us(tier: u64, adaptive: bool, thrash_protected: bool) -> u64 {
     if !adaptive {
         return IDLE_US;
     }
-    if thrash_protected && tier < 3 {
-        return IDLE_US;
+    if thrash_protected {
+        return if tier >= 3 { IDLE_WARM_US } else { IDLE_US };
     }
     adaptive_idle_us(tier, true)
 }
 
 /// Maximum number of idle chunks unmapped in a single `send()` call.
 fn max_idle_unmaps_for_tier(tier: u64, adaptive: bool) -> usize {
-    if !adaptive || tier >= 3 {
+    if !adaptive {
         return usize::MAX;
     }
-    MAX_IDLE_UNMAPS_PER_SEND
+    if tier >= 3 {
+        MAX_IDLE_UNMAPS_EMERGENCY
+    } else {
+        MAX_IDLE_UNMAPS_PER_SEND
+    }
 }
 
 /// What a buffer is for, for the counts.
@@ -727,8 +734,9 @@ pub(crate) fn counts(class: Class) -> Counts {
 #[cfg(test)]
 mod span_tests {
     use super::{
-        IDLE_EMERGENCY_US, IDLE_PRESSURE_US, IDLE_US, IDLE_WARM_US, MAX_IDLE_UNMAPS_PER_SEND,
-        adaptive_idle_us, chunk_idle_timeout_us, max_idle_unmaps_for_tier, round_up_to_chunk, span_chunks,
+        IDLE_EMERGENCY_US, IDLE_PRESSURE_US, IDLE_US, IDLE_WARM_US, MAX_IDLE_UNMAPS_EMERGENCY,
+        MAX_IDLE_UNMAPS_PER_SEND, adaptive_idle_us, chunk_idle_timeout_us, max_idle_unmaps_for_tier,
+        round_up_to_chunk, span_chunks,
     };
 
     #[test]
@@ -763,15 +771,15 @@ mod span_tests {
         assert_eq!(adaptive_idle_us(2, false), IDLE_US);
 
         // Thrash-protected chunks stay at full 2.0s timeout in Tier 0..=2,
-        // but yield immediately in Tier 3 Emergency to prevent VRAM spillover.
+        // and get 1.0s protection in Tier 3 Emergency to stop ping-pong thrashing.
         assert_eq!(chunk_idle_timeout_us(1, true, true), IDLE_US);
         assert_eq!(chunk_idle_timeout_us(2, true, true), IDLE_US);
-        assert_eq!(chunk_idle_timeout_us(3, true, true), IDLE_EMERGENCY_US);
+        assert_eq!(chunk_idle_timeout_us(3, true, true), IDLE_WARM_US);
         assert_eq!(chunk_idle_timeout_us(2, false, false), IDLE_US);
 
         assert_eq!(max_idle_unmaps_for_tier(0, false), usize::MAX);
         assert_eq!(max_idle_unmaps_for_tier(1, true), MAX_IDLE_UNMAPS_PER_SEND);
         assert_eq!(max_idle_unmaps_for_tier(2, true), MAX_IDLE_UNMAPS_PER_SEND);
-        assert_eq!(max_idle_unmaps_for_tier(3, true), usize::MAX);
+        assert_eq!(max_idle_unmaps_for_tier(3, true), MAX_IDLE_UNMAPS_EMERGENCY);
     }
 }

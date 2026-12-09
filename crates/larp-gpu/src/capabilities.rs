@@ -17,6 +17,8 @@ pub(crate) struct CapabilityReport {
     pub(crate) enhanced_barriers: bool,
     pub(crate) dxr_1_2_ready: bool,
     pub(crate) ser_supported: bool,
+    pub(crate) uma: bool,
+    pub(crate) cache_coherent_uma: bool,
     pub(crate) dlssd_dll_present: bool,
     pub(crate) nvml_available: bool,
     pub(crate) async_compute_enabled: bool,
@@ -111,12 +113,26 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
                 .is_ok()
         };
 
+        // D3D12_FEATURE_ARCHITECTURE1 (Solusi 1.3 True-UMA hardware probe):
+        let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let arch1_ok = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&mut arch1 as *mut D3D12_FEATURE_DATA_ARCHITECTURE1).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() as u32,
+                )
+                .is_ok()
+        };
+
         let report = CapabilityReport {
             raytracing_tier: if rt_ok { raytracing_tier_name(o5.RaytracingTier) } else { "unknown" },
             mesh_shader_tier: if mesh_ok { mesh_shader_tier_name(o7.MeshShaderTier) } else { "unknown" },
             enhanced_barriers: eb_ok && o12.EnhancedBarriersSupported.as_bool(),
             dxr_1_2_ready: rt_ok && o5.RaytracingTier.0 >= 12,
             ser_supported: o22_ok && o22[0] != 0,
+            uma: arch1_ok && arch1.UMA.as_bool(),
+            cache_coherent_uma: arch1_ok && arch1.CacheCoherentUMA.as_bool(),
             dlssd_dll_present: detect_dlssd_dll(),
             nvml_available: crate::nvml::available(),
             async_compute_enabled: crate::queues::async_compute(),
@@ -132,6 +148,8 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
             enhanced_barriers = report.enhanced_barriers,
             dxr_1_2_ready = report.dxr_1_2_ready,
             ser_supported = report.ser_supported,
+            uma = report.uma,
+            cache_coherent_uma = report.cache_coherent_uma,
             dlssd_dll = report.dlssd_dll_present,
             nvml = report.nvml_available,
             async_compute = report.async_compute_enabled,
@@ -139,7 +157,7 @@ pub(crate) fn probe(device: &ID3D12Device) -> &'static CapabilityReport {
             vram_governor = report.vram_governor_enabled,
             rt_build_mode = report.rt_build_mode,
             rt_static_fast_trace = report.rt_static_fast_trace,
-            "antigravity v0.5 capabilities"
+            "antigravity v0.6 capabilities"
         );
         report
     })

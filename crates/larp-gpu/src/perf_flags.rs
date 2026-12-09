@@ -103,6 +103,19 @@ pub(crate) fn opt_barrier_batch() -> bool {
     )
 }
 
+/// Gelombang 2 (v0.6-rc2, Solusi 2.1): thread-local 256-slot immutable
+/// descriptor table layout cache (`tablefill::entries`) avoiding repeated
+/// unaligned title-memory layout decoding across 10k+ draws/frame.
+#[inline]
+pub(crate) fn opt_desc_dirty_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_DESC_DIRTY_CACHE",
+        "v0.6 descriptor layout cache & fast binding",
+    )
+}
+
 /// Parses `LARP_GPU_UPLOAD_BUDGET_MB` (clamped to `0..=1024` MiB) or selects a
 /// safe default based on the GPU's VRAM budget (`64 MiB` on `<= 9 GiB` 8 GB cards,
 /// `192 MiB` on larger cards) to prevent 8 GB VRAM spillover.

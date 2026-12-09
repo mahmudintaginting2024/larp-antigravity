@@ -2837,7 +2837,21 @@ pub(crate) fn copy_memo() -> bool {
 }
 
 /// Slots in a thread's per-list shadow lookup memo ([`CopyMemo`]).
-const LIST_MEMO_SLOTS: usize = 64;
+/// Expanded in v0.6-rc2 (64 -> 256) to prevent hash-collision thrashing on
+/// 10,000+ draw urban scenes while fitting cleanly inside L1/L2 cache.
+const LIST_MEMO_SLOTS: usize = 256;
+
+/// Gelombang 2 (Solusi 2.1): lock-free hit/miss counters for `CopyMemo`.
+static COPY_MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPY_MEMO_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Telemetry snapshot for Gelombang 2 (`copy_memo_hits`, `copy_memo_misses`).
+pub(crate) fn wave2_copy_memo_stats() -> (u64, u64) {
+    (
+        COPY_MEMO_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        COPY_MEMO_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 /// Direct-mapped per-list shadow lookup cache invalidated whenever the active
 /// list, shadow stage sequence (`crate::descriptor::stage::seq`), or frame
@@ -2877,7 +2891,7 @@ impl<T> CopyMemo<T> {
 
     fn slot_index(address: u64, len: u64) -> usize {
         let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((h >> 58) as usize) % LIST_MEMO_SLOTS
+        ((h >> 56) as usize) & (LIST_MEMO_SLOTS - 1)
     }
 
     fn get_or_insert_with(
@@ -2912,6 +2926,7 @@ impl<T> CopyMemo<T> {
                 // sequence read and the hit can leave the old Arc alive via
                 // another list, so Weak::upgrade() alone cannot prove freshness.
                 if read_seq() == seq_before && read_frame() == frame_before {
+                    COPY_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     on_hit(&arc);
                     return Some(arc);
                 }
@@ -2924,6 +2939,7 @@ impl<T> CopyMemo<T> {
             self.slots[i] = None;
             self.filled -= 1;
         }
+        COPY_MEMO_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let found = lookup(address, len)?;
         // Only populate the cache if neither the stage sequence nor the frame
         // advanced while `lookup` ran; otherwise discard stale entries for this

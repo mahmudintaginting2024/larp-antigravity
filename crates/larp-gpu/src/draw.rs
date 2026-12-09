@@ -7220,13 +7220,41 @@ fn has_host_signature(kind: u32, stride: u32) -> bool {
     true
 }
 
+/// Gelombang 2 (Solusi 2.3): count of fast-path TLS command signature hits.
+static INDIRECT_SIG_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Telemetry snapshot for Gelombang 2 (`indirect_sig_hits`).
+pub(crate) fn wave2_indirect_sig_hits() -> u64 {
+    INDIRECT_SIG_HITS.load(Ordering::Relaxed)
+}
+
 /// Runs `f` with a borrowed reference to the cached host command signature
-/// for `(kind, stride)` (zero COM `AddRef`/`Release` per indirect call).
+/// for `(kind, stride)` using a single-pass move-to-front TLS lookup (zero COM
+/// `AddRef`/`Release` and no double scan per indirect call).
 fn with_host_signature<R>(kind: u32, stride: u32, f: impl FnOnce(&ID3D12CommandSignature) -> R) -> Option<R> {
-    if !has_host_signature(kind, stride) {
-        return None;
+    let mut f = Some(f);
+    let hit = HOST_SIGNATURES.with_borrow_mut(|m| {
+        if let Some(pos) = m.iter().position(|(k, _)| *k == (kind, stride)) {
+            if pos != 0 {
+                m.swap(0, pos);
+            }
+            INDIRECT_SIG_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(f.take().unwrap()(&m[0].1));
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
     }
-    HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| f(s)))
+    let signature = host_signature_made(kind, stride)?;
+    Some(HOST_SIGNATURES.with_borrow_mut(|m| {
+        m.push(((kind, stride), signature));
+        let last = m.len() - 1;
+        if last != 0 {
+            m.swap(0, last);
+        }
+        f.take().unwrap()(&m[0].1)
+    }))
 }
 
 /// [`host_signature`], from the signatures every thread shares.

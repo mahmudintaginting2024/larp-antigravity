@@ -26,9 +26,65 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+/// Gelombang 2 (Solusi 2.1): direct-mapped thread-local cache for immutable
+/// `rage_desc_table_layout` entries (`(layout_addr, persistent) -> (count, entries)`).
+const LAYOUT_CACHE_SLOTS: usize = 256;
+
+static LAYOUT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Telemetry snapshot for Gelombang 2 (`layout_cache_hits`, `layout_cache_misses`).
+pub(crate) fn wave2_layout_cache_stats() -> (u64, u64) {
+    (LAYOUT_CACHE_HITS.load(Relaxed), LAYOUT_CACHE_MISSES.load(Relaxed))
+}
+
+#[derive(Clone)]
+struct CachedLayout {
+    key: (u64, bool),
+    count: u32,
+    entries: Box<[u32]>,
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    slots: Vec<Option<CachedLayout>>,
+}
+
+impl LayoutCache {
+    fn slot_index(layout: u64, persistent: bool) -> usize {
+        let h = (layout ^ (layout >> 17) ^ u64::from(persistent)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h >> 56) as usize) & (LAYOUT_CACHE_SLOTS - 1)
+    }
+
+    fn get(&self, layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
+        let entry = self.slots.get(Self::slot_index(layout, persistent)).and_then(Option::as_ref)?;
+        if entry.key == (layout, persistent) {
+            out.extend_from_slice(&entry.entries);
+            return Some(entry.count);
+        }
+        None
+    }
+
+    fn put(&mut self, layout: u64, persistent: bool, count: u32, entries: &[u32]) {
+        if self.slots.is_empty() {
+            self.slots = vec![None; LAYOUT_CACHE_SLOTS];
+        }
+        let idx = Self::slot_index(layout, persistent);
+        self.slots[idx] = Some(CachedLayout {
+            key: (layout, persistent),
+            count,
+            entries: entries.to_vec().into_boxed_slice(),
+        });
+    }
+}
+
+thread_local! {
+    static LAYOUT_CACHE: RefCell<LayoutCache> = const { RefCell::new(LayoutCache { slots: Vec::new() }) };
+}
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +179,15 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    let cache_on = crate::perf_flags::opt_desc_dirty_cache();
+    if cache_on {
+        if let Some(cached_count) = LAYOUT_CACHE.with_borrow(|c| c.get(layout, persistent, out)) {
+            LAYOUT_CACHE_HITS.fetch_add(1, Relaxed);
+            return Some(cached_count);
+        }
+        LAYOUT_CACHE_MISSES.fetch_add(1, Relaxed);
+    }
+    let start_len = out.len();
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -158,6 +223,9 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             }
             out.push(k | class << CLASS_SHIFT);
         }
+    }
+    if cache_on {
+        LAYOUT_CACHE.with_borrow_mut(|c| c.put(layout, persistent, count, &out[start_len..]));
     }
     Some(count)
 }
@@ -485,4 +553,36 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod wave2_layout_cache_tests {
+    use super::LayoutCache;
+
+    #[test]
+    fn empty_cache_returns_none_without_panicking_and_hits_after_put() {
+        let mut cache = LayoutCache::default();
+        let mut out = Vec::new();
+        assert_eq!(cache.get(0x1400_1000, false, &mut out), None);
+        assert!(out.is_empty());
+
+        cache.put(0x1400_1000, false, 16, &[1, 2, 3]);
+        assert_eq!(cache.get(0x1400_1000, false, &mut out), Some(16));
+        assert_eq!(out, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn separates_transient_and_persistent_keys_for_same_layout_address() {
+        let mut cache = LayoutCache::default();
+        let layout = 0x1400_2000;
+        cache.put(layout, false, 8, &[10, 20]);
+        cache.put(layout, true, 12, &[30, 40, 50]);
+
+        let mut out_t = Vec::new();
+        let mut out_p = Vec::new();
+        assert_eq!(cache.get(layout, false, &mut out_t), Some(8));
+        assert_eq!(cache.get(layout, true, &mut out_p), Some(12));
+        assert_eq!(out_t, vec![10, 20]);
+        assert_eq!(out_p, vec![30, 40, 50]);
+    }
 }

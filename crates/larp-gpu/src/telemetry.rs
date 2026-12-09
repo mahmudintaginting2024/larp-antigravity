@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.6.0-rc1";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.6.0-rc2";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -308,12 +308,14 @@ impl SessionState {
 
         let caps_json = match crate::capabilities::current() {
             Some(c) => format!(
-                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{}}}",
+                "{{\"rt_tier\":\"{}\",\"mesh_tier\":\"{}\",\"enhanced_barriers\":{},\"dxr_1_2_ready\":{},\"ser_supported\":{},\"uma\":{},\"cache_coherent_uma\":{},\"dlssd_dll\":{},\"nvml\":{},\"async_compute\":{},\"pipeline_pack\":{},\"vram_governor\":{},\"rt_build_mode\":\"{}\",\"rt_static_fast_trace\":{}}}",
                 c.raytracing_tier,
                 c.mesh_shader_tier,
                 c.enhanced_barriers,
                 c.dxr_1_2_ready,
                 c.ser_supported,
+                c.uma,
+                c.cache_coherent_uma,
                 c.dlssd_dll_present,
                 c.nvml_available,
                 c.async_compute_enabled,
@@ -328,6 +330,9 @@ impl SessionState {
         let (sparse_adaptive_unmaps, sparse_thrash_saved) = crate::sparse::wave1_stats();
         let (gpu_upload_promoted, gpu_upload_fallbacks, gpu_upload_live_bytes) = crate::staging::wave1_stats();
         let barriers_coalesced = crate::barriers::wave1_coalesced();
+        let (copy_memo_hits, copy_memo_misses) = crate::descriptor::host::wave2_copy_memo_stats();
+        let (layout_cache_hits, layout_cache_misses) = crate::tablefill::wave2_layout_cache_stats();
+        let indirect_sig_hits = crate::draw::wave2_indirect_sig_hits();
 
         let hs = top_hotspots(10);
         let hs_items: Vec<String> = hs
@@ -376,6 +381,7 @@ impl SessionState {
                 "  \"queue_submits\": {{\"graphics\":{},\"compute\":{},\"compute_waits\":{}}},\n",
                 "  \"pipeline_pack\": {{\"hits\":{},\"misses\":{},\"entries\":{}}},\n",
                 "  \"v06_wave1\": {{\"sparse_adaptive_unmaps\":{},\"sparse_thrash_saved\":{},\"gpu_upload_promoted\":{},\"gpu_upload_fallbacks\":{},\"gpu_upload_live_mb\":{},\"barriers_coalesced\":{}}},\n",
+                "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{}}},\n",
                 "  \"capabilities\": {},\n",
                 "  \"top_hotspot_pipelines\": [{}]\n",
                 "}}\n"
@@ -420,6 +426,11 @@ impl SessionState {
             gpu_upload_fallbacks,
             gpu_upload_live_bytes >> 20,
             barriers_coalesced,
+            copy_memo_hits,
+            copy_memo_misses,
+            layout_cache_hits,
+            layout_cache_misses,
+            indirect_sig_hits,
             caps_json,
             hs_items.join(","),
         )
@@ -683,7 +694,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.6.0-rc1\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.6.0-rc2\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -697,6 +708,7 @@ mod tests {
         assert!(summary.contains("\"bvh_tlas_builds\":"));
         assert!(summary.contains("\"bvh_blas_builds\":"));
         assert!(summary.contains("\"v06_wave1\": {"));
+        assert!(summary.contains("\"v06_wave2\": {"));
         assert!(summary.contains("\"top_hotspot_pipelines\": [{\"name\":\"deadbeef1234\""));
     }
 }
