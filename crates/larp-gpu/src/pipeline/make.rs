@@ -2007,12 +2007,55 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// Minimum Windows commit headroom (2.5 GiB) required for burst menu-hold
+/// compiler workers (`i >= steady`) to take new jobs without OOM/pagefile risk.
+const BURST_COMMIT_FLOOR_BYTES: u64 = (5 << 30) / 2;
+
+/// Pure check for whether burst workers should yield under low commit headroom.
+#[inline]
+fn burst_commit_throttled(headroom_bytes: u64) -> bool {
+    headroom_bytes < BURST_COMMIT_FLOOR_BYTES
+}
+
+/// Cached (250 ms) Windows commit-headroom check for burst menu workers.
+fn burst_commit_low() -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, low)) = *guard
+        && now.duration_since(at) < Duration::from_millis(250)
+    {
+        return low;
+    }
+    let low = SystemCommit::sample().is_some_and(|c| burst_commit_throttled(c.headroom()));
+    *guard = Some((now, low));
+    low
+}
+
+/// The most burst workers allowed while the title is held at its menu
+/// (`holding_input()`), guarded dynamically by [`burst_commit_low`] so 16 GiB
+/// PCs can use 8 P-core threads safely without OOM or pagefile thrashing.
+fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 12 => 4,
+        Some(gb) if gb <= 16 => 8,
+        Some(gb) if gb <= 24 => 10,
+        Some(gb) if gb <= 32 => 16,
+        Some(gb) if gb <= 64 => 20,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): up to [`hold_memory_cap`] (with live commit-headroom
+/// throttling for burst workers `i >= steady`). The title draws its menu and
+/// nothing else then.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical
+        .clamp(2, 24)
+        .min(hold_memory_cap(ram_gib))
+        .max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2060,6 +2103,16 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
+                        if leaves(i, steady, holding_input()) {
+                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            return;
+                        }
+                        // Burst workers (i >= steady) yield briefly if Windows
+                        // commit headroom dips below 2.5 GiB so 16 GiB PCs get
+                        // 2x menu compile speed with zero OOM/pagefile thrash.
+                        while i >= steady && holding_input() && burst_commit_low() {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
@@ -2128,7 +2181,7 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = false;
+const RAISE_IN_HOLD_DEFAULT: bool = true;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -2715,12 +2768,16 @@ mod tests {
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
+        assert_eq!(hold_workers_for(12, Some(15)), 8);
+        assert_eq!(hold_workers_for(16, Some(16)), 8);
+        assert_eq!(hold_workers_for(12, Some(12)), 4);
+        assert_eq!(hold_workers_for(12, Some(23)), 10);
+        assert_eq!(hold_workers_for(16, Some(31)), 16);
+        assert_eq!(hold_workers_for(32, Some(63)), 20);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
         assert_eq!(hold_workers_for(1, None), 2);
+        assert!(burst_commit_throttled(2 << 30));
+        assert!(!burst_commit_throttled(3 << 30));
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }

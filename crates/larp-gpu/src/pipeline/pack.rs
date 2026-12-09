@@ -278,29 +278,28 @@ impl PackStore {
         if blob.is_empty() || blob.len() as u64 > MAX_BLOB_LEN {
             return Ok(false);
         }
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !replace && inner.index.contains_key(&key) {
-            return Ok(false);
-        }
+        // Compute BLAKE3 and assemble the single contiguous record buffer
+        // BEFORE taking the exclusive write lock so reader threads never stall
+        // during hashing, and disk I/O uses 1 syscall instead of 2.
         let hash = blake3::hash(blob);
         let mut hash16 = [0u8; 16];
         hash16.copy_from_slice(&hash.as_bytes()[..16]);
 
-        let mut rec_header = [0u8; RECORD_HEADER_LEN];
-        rec_header[..32].copy_from_slice(&key);
-        rec_header[32..40].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-        rec_header[40..56].copy_from_slice(&hash16);
+        let mut record = Vec::with_capacity(RECORD_HEADER_LEN + blob.len());
+        record.extend_from_slice(&key);
+        record.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+        record.extend_from_slice(&hash16);
+        record.extend_from_slice(blob);
 
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !replace && inner.index.contains_key(&key) {
+            return Ok(false);
+        }
         let write_at = inner.valid_end;
         let data_offset = write_at + RECORD_HEADER_LEN as u64;
-        // Write header + payload sequentially at `valid_end`.
         let mut written = 0usize;
-        while written < rec_header.len() {
-            written += inner.file.seek_write(&rec_header[written..], write_at + written as u64)?;
-        }
-        let mut blob_written = 0usize;
-        while blob_written < blob.len() {
-            blob_written += inner.file.seek_write(&blob[blob_written..], data_offset + blob_written as u64)?;
+        while written < record.len() {
+            written += inner.file.seek_write(&record[written..], write_at + written as u64)?;
         }
         inner.valid_end = data_offset + blob.len() as u64;
         inner.index.insert(

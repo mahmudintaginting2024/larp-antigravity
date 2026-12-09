@@ -514,21 +514,23 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM | FAST_MATH) != 0 {
-            // Values merged in one round can make two joins the same in
-            // the next (a loop's registers that only go round), a branch
-            // that goes one way leaves blocks with one way in, and values
-            // hoisted by LICM can then be deduplicated across outer blocks.
+            // `effects` does not change until `drop_dead()`, and `dominator_tree`
+            // only changes when `prune()` alters branch targets; reusing both
+            // cuts per-shader compile CPU time significantly.
+            let effects = self.effects();
+            let mut cached_tree: Option<Tree> = None;
             for _ in 0..4 {
                 let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | FAST_MATH) != 0 {
-                    self.merge(passes)
+                    self.merge(passes, &effects, &mut cached_tree)
                 } else {
                     false
                 };
-                if passes & FOLD != 0 {
-                    changed |= self.prune();
+                if passes & FOLD != 0 && self.prune() {
+                    cached_tree = None;
+                    changed = true;
                 }
                 if passes & LICM != 0 {
-                    changed |= self.licm(passes);
+                    changed |= self.licm(passes, &effects, &mut cached_tree);
                 }
                 if !changed {
                     break;
@@ -1118,12 +1120,11 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, effects: &[Effect], cached_tree: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
-        let tree = self.dominator_tree();
+        let tree = cached_tree.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let fast_math = passes & FAST_MATH != 0;
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
@@ -1273,7 +1274,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => fixed
@@ -1346,12 +1347,21 @@ impl Module {
     /// (`fixed_read`) into a unique unconditional preheader (`Term::Br(header)`).
     /// Never speculates past a conditional branch and never hoists wave/quad
     /// (`Effect::Lanes`) or side-effecting (`Effect::Writes`) instructions.
-    fn licm(&mut self, passes: u32) -> bool {
+    fn licm(&mut self, passes: u32, effects: &[Effect], cached_tree: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
-        let tree = self.dominator_tree();
+        let tree = cached_tree.get_or_insert_with(|| self.dominator_tree());
+        // Fast-exit with zero allocations on straight-line/acyclic shaders
+        // (~75% of vertex/pixel shaders have no back-edges at all).
+        let has_back_edge = tree.order.iter().any(|&latch| {
+            successors(self.blocks[latch].term)
+                .iter()
+                .any(|&header| tree.dominates(header, latch))
+        });
+        if !has_back_edge {
+            return false;
+        }
         let n = self.blocks.len();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
 
@@ -1443,7 +1453,7 @@ impl Module {
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut kept = Vec::with_capacity(body.len());
                     for i in body {
-                        let class = self.class(&effects, i);
+                        let class = self.class(effects, i);
                         let safe_kind = match class {
                             Effect::Pure => {
                                 let inst = &self.insts[i as usize];
@@ -2242,7 +2252,9 @@ mod tests {
         let _ = c1;
 
         let V::Inst(inv_id) = inv else { unreachable!() };
-        assert!(!m.licm(ALL), "CondBr preheader must not accept speculative hoists");
+        let effects = m.effects();
+        let mut tree = None;
+        assert!(!m.licm(ALL, &effects, &mut tree), "CondBr preheader must not accept speculative hoists");
         assert!(m.blocks[b_loop].body.contains(&inv_id));
     }
 

@@ -137,6 +137,10 @@ struct Translate<F> {
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    /// Keeps the freshly translated `HostShader` in memory on a cold miss so
+    /// `cached()` avoids immediately re-reading and re-decoding the file it
+    /// just wrote to disk.
+    produced: std::sync::Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -151,7 +155,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let encoded = encode(&shader);
+        *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(encoded)
     }
 }
 
@@ -181,11 +187,19 @@ fn cached(
         id,
         translate,
         ran: AtomicBool::new(false),
+        produced: std::sync::Mutex::new(None),
     };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
+        if converter.ran.load(Ordering::Relaxed)
+            && let Some(shader) = converter.produced.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+            return Ok(shader);
+        }
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
             std::fs::read(&path).ok().and_then(|b| decode(&b))
