@@ -1108,6 +1108,80 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Gelombang 1 (Solusi 2.2): count of redundant global barriers eliminated by
+/// `coalesce_globals` inside `title_groups`.
+static BARRIERS_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Telemetry snapshot for Gelombang 1 (`barriers_coalesced`).
+pub(crate) fn wave1_coalesced() -> u64 {
+    BARRIERS_COALESCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// In-place, zero-allocation deduplication and same-sync coalescing of global
+/// barriers within a single `Barrier` call (Solusi 2.2).
+///
+/// Soundness invariants:
+/// - Exact duplicates within the same `Barrier` call are 100% redundant.
+/// - `FULL` (`SYNC_ALL/COMMON -> SYNC_ALL/COMMON`) strictly subsumes all other
+///   global barriers in the same call.
+/// - Two barriers with identical `[sync_before, sync_after]` and no `ACCESS_NO_ACCESS`
+///   are merged only if either side is `ACCESS_COMMON` (widening that sync pair to
+///   `[ACCESS_COMMON, ACCESS_COMMON]`) OR the bitwise-OR access pair satisfies
+///   `Global::global_takes()` (preserving D3D12 Enhanced Barriers debug ID 1331).
+pub(crate) fn coalesce_globals(kept: &mut Vec<Global>) -> u64 {
+    let before = kept.len();
+    if before <= 1 {
+        return 0;
+    }
+    if kept.iter().any(|&g| g == FULL) {
+        kept.clear();
+        kept.push(FULL);
+        return (before - 1) as u64;
+    }
+    let mut write = 0usize;
+    for i in 0..before {
+        let cur = kept[i];
+        let mut merged = false;
+        for slot in &mut kept[..write] {
+            if *slot == cur {
+                merged = true;
+                break;
+            }
+            if slot.sync == cur.sync
+                && slot.access[0] != ACCESS_NO_ACCESS
+                && slot.access[1] != ACCESS_NO_ACCESS
+                && cur.access[0] != ACCESS_NO_ACCESS
+                && cur.access[1] != ACCESS_NO_ACCESS
+            {
+                if slot.access[0] == ACCESS_COMMON
+                    || slot.access[1] == ACCESS_COMMON
+                    || cur.access[0] == ACCESS_COMMON
+                    || cur.access[1] == ACCESS_COMMON
+                {
+                    slot.access = [ACCESS_COMMON, ACCESS_COMMON];
+                    merged = true;
+                    break;
+                }
+                let cand = Global {
+                    sync: slot.sync,
+                    access: [slot.access[0] | cur.access[0], slot.access[1] | cur.access[1]],
+                };
+                if cand.global_takes() {
+                    *slot = cand;
+                    merged = true;
+                    break;
+                }
+            }
+        }
+        if !merged {
+            kept[write] = cur;
+            write += 1;
+        }
+    }
+    kept.truncate(write);
+    (before - write) as u64
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1124,6 +1198,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if crate::perf_flags::opt_barrier_batch() {
+            let saved = coalesce_globals(&mut read.kept);
+            if saved > 0 {
+                BARRIERS_COALESCED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1718,5 +1798,71 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod wave1_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_exact_duplicate_globals_in_place() {
+        let g1 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let g2 = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let mut kept = vec![g1, g1, g2, g1, g2];
+        assert_eq!(coalesce_globals(&mut kept), 3);
+        assert_eq!(kept, vec![g1, g2]);
+    }
+
+    #[test]
+    fn full_barrier_subsumes_all_other_globals() {
+        let g1 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut kept = vec![g1, FULL, g1];
+        assert_eq!(coalesce_globals(&mut kept), 2);
+        assert_eq!(kept, vec![FULL]);
+    }
+
+    #[test]
+    fn merges_compatible_same_sync_and_preserves_incompatible_layout_accesses() {
+        // Compatible same-sync buffer accesses merge cleanly via bitwise OR.
+        let a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let mut kept = vec![a, b];
+        assert_eq!(coalesce_globals(&mut kept), 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            kept[0].access,
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT]
+        );
+        assert!(kept[0].global_takes());
+
+        // Incompatible texture layout accesses (DEPTH_STENCIL_WRITE vs SHADER_RESOURCE)
+        // MUST NOT merge if `global_takes()` would reject the combined pair (D3D12 ID 1331).
+        let ds = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE],
+        };
+        let sr = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        let mut sep = vec![ds, sr];
+        assert_eq!(coalesce_globals(&mut sep), 0);
+        assert_eq!(sep, vec![ds, sr]);
     }
 }

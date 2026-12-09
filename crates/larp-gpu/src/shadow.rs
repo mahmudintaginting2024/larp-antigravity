@@ -404,6 +404,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    // Gelombang 1 (Solusi 1.1): under VRAM Governor Pressure/Emergency (Tier >= 2),
+    // avoid allocating new GPU_UPLOAD mapped windows into tight 8 GB VRAM.
+    if crate::perf_flags::opt_gpu_upload_rings() && crate::cardmem::governor_tier() >= 2 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {

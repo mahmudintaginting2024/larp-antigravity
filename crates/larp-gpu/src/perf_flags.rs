@@ -67,9 +67,68 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Gelombang 1 (v0.6-rc1, Solusi 1.2): adaptive sparse-tile idle eviction &
+/// anti-thrashing hysteresis driven by VRAM Governor pressure tier.
+#[inline]
+pub(crate) fn opt_adaptive_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_ADAPTIVE_EVICT",
+        "v0.6 adaptive sparse-tile eviction & anti-thrashing",
+    )
+}
+
+/// Gelombang 1 (v0.6-rc1, Solusi 1.1): budget-capped D3D12_HEAP_TYPE_GPU_UPLOAD
+/// (ReBAR) promotion for write-only staging ring arenas with VRAM pressure guard.
+#[inline]
+pub(crate) fn opt_gpu_upload_rings() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_GPU_UPLOAD_RINGS",
+        "v0.6 budget-capped GPU_UPLOAD / ReBAR staging rings",
+    )
+}
+
+/// Gelombang 1 (v0.6-rc1, Solusi 2.2): zero-alloc enhanced global barrier
+/// deduplication & compatible same-sync coalescing in `barriers::title_groups`.
+#[inline]
+pub(crate) fn opt_barrier_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_BARRIER_BATCH",
+        "v0.6 enhanced global barrier coalescing",
+    )
+}
+
+/// Parses `LARP_GPU_UPLOAD_BUDGET_MB` (clamped to `0..=1024` MiB) or selects a
+/// safe default based on the GPU's VRAM budget (`64 MiB` on `<= 9 GiB` 8 GB cards,
+/// `192 MiB` on larger cards) to prevent 8 GB VRAM spillover.
+pub(crate) fn parse_gpu_upload_budget_mb(env_val: Option<&str>, card_budget_bytes: Option<u64>) -> u64 {
+    if let Some(mb) = env_val.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return mb.min(1024) << 20;
+    }
+    match card_budget_bytes {
+        Some(bytes) if bytes <= (9u64 << 30) => 64 << 20,
+        _ => 192 << 20,
+    }
+}
+
+/// Cached byte cap for `GPU_UPLOAD` staging ring arenas (`LARP_GPU_UPLOAD_BUDGET_MB`).
+#[inline]
+pub(crate) fn gpu_upload_budget_bytes(card_budget_bytes: Option<u64>) -> u64 {
+    static ENV_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+    let env_val = ENV_OVERRIDE
+        .get_or_init(|| std::env::var("LARP_GPU_UPLOAD_BUDGET_MB").ok())
+        .as_deref();
+    parse_gpu_upload_budget_mb(env_val, card_budget_bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, parse_gpu_upload_budget_mb};
     use std::ffi::OsStr;
 
     #[test]
@@ -88,5 +147,15 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn gpu_upload_budget_respects_override_clamp_and_card_size() {
+        assert_eq!(parse_gpu_upload_budget_mb(None, Some(6400 << 20)), 64 << 20);
+        assert_eq!(parse_gpu_upload_budget_mb(None, Some(9 << 30)), 64 << 20);
+        assert_eq!(parse_gpu_upload_budget_mb(None, Some(12 << 30)), 192 << 20);
+        assert_eq!(parse_gpu_upload_budget_mb(Some(" 96 "), Some(6400 << 20)), 96 << 20);
+        assert_eq!(parse_gpu_upload_budget_mb(Some("0"), Some(12 << 30)), 0);
+        assert_eq!(parse_gpu_upload_budget_mb(Some("4096"), Some(12 << 30)), 1024 << 20);
     }
 }

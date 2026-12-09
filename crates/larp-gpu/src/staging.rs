@@ -25,6 +25,8 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
@@ -34,6 +36,60 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Proactive spare-arena trim intervals for `GPU_UPLOAD` arenas under VRAM Pressure / Emergency.
+const GPU_UPLOAD_PRESSURE_IDLE_MS: u64 = 1_000;
+const GPU_UPLOAD_EMERGENCY_IDLE_MS: u64 = 500;
+
+/// Gelombang 1 (Solusi 1.1): live bytes, promotions, and fallbacks for
+/// budget-capped `D3D12_HEAP_TYPE_GPU_UPLOAD` staging ring arenas.
+static GPU_UPLOAD_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
+static GPU_UPLOAD_PROMOTED: AtomicU64 = AtomicU64::new(0);
+static GPU_UPLOAD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Telemetry snapshot for Gelombang 1 (`promoted`, `fallbacks`, `live_bytes`).
+pub(crate) fn wave1_stats() -> (u64, u64, u64) {
+    (
+        GPU_UPLOAD_PROMOTED.load(Ordering::Relaxed),
+        GPU_UPLOAD_FALLBACKS.load(Ordering::Relaxed),
+        GPU_UPLOAD_ARENA_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// Leak-proof RAII lease accounting for a `GPU_UPLOAD`-backed staging arena.
+/// Intentionally neither `Copy` nor `Clone` so every reservation is released once.
+#[derive(Debug)]
+struct GpuUploadLease {
+    bytes: u64,
+}
+
+impl Drop for GpuUploadLease {
+    fn drop(&mut self) {
+        GPU_UPLOAD_ARENA_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Atomically reserves `bytes` under `budget`, returning `false` on cap exceeded or overflow.
+fn try_reserve_gpu_upload(counter: &AtomicU64, bytes: u64, budget: u64) -> bool {
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_add(bytes).filter(|&next| next <= budget)
+        })
+        .is_ok()
+}
+
+/// Spare arena idle trim timeout: trims `GPU_UPLOAD` arenas proactively under
+/// VRAM Governor Tier 2 (1.0 s) and Tier 3 (0.5 s) so VRAM is freed immediately.
+fn arena_idle_ms(tier: u64, is_gpu_upload: bool) -> u64 {
+    if is_gpu_upload {
+        match tier {
+            t if t >= 3 => GPU_UPLOAD_EMERGENCY_IDLE_MS,
+            2 => GPU_UPLOAD_PRESSURE_IDLE_MS,
+            _ => IDLE_MS,
+        }
+    } else {
+        IDLE_MS
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -54,6 +110,8 @@ struct Arena {
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
+    /// Present when this arena resides in `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR).
+    gpu_upload: Option<GpuUploadLease>,
 }
 
 #[derive(Default)]
@@ -71,8 +129,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
+    }
+
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
     }
 }
 
@@ -144,7 +207,13 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena {
+            buffer: made.buffer,
+            data: made.data,
+            used: 0,
+            usage: Usage::default(),
+            gpu_upload: made.gpu_upload,
+        });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -205,8 +274,14 @@ impl Staging {
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        let tier = crate::cardmem::governor_tier();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current
+                && slot.as_mut().is_some_and(|a| {
+                    let idle_ms = arena_idle_ms(tier, a.gpu_upload.is_some());
+                    a.usage.expired_after(finished, now, idle_ms)
+                })
+            {
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -229,13 +304,37 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
+        // Gelombang 1 (Solusi 1.1): promote reusable write-only staging arenas into
+        // budget-capped `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR) when VRAM is in Comfort/Warm
+        // tier and strictly within both the 80% VRAM headroom guard and ring budget cap.
+        if !self.own && crate::perf_flags::opt_gpu_upload_rings() {
+            let tier = crate::cardmem::governor_tier();
+            let card_budget = crate::cardmem::figures().map(|f| f.budget);
+            let budget = crate::perf_flags::gpu_upload_budget_bytes(card_budget);
+            if tier <= 1
+                && budget >= bytes
+                && crate::cardmem::may_place(bytes)
+                && try_reserve_gpu_upload(&GPU_UPLOAD_ARENA_BYTES, bytes, budget)
+            {
+                let lease = GpuUploadLease { bytes };
+                if let Some((buffer, data)) = host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes) {
+                    let name = self.name;
+                    crate::host::name(&buffer, || name.into());
+                    (self.made)(true, bytes);
+                    GPU_UPLOAD_PROMOTED.fetch_add(1, Ordering::Relaxed);
+                    return Some(Made { buffer, data, own: false, len: bytes, gpu_upload: Some(lease) });
+                }
+                // `lease` drops here automatically, releasing `GPU_UPLOAD_ARENA_BYTES`.
+            }
+            GPU_UPLOAD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        }
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made { buffer, data, own: self.own, len: bytes, gpu_upload: None })
     }
 }
 
@@ -245,6 +344,7 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+    gpu_upload: Option<GpuUploadLease>,
 }
 
 #[cfg(test)]
@@ -263,6 +363,32 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn gpu_upload_reservation_enforces_budget_and_overflow_safety() {
+        let counter = AtomicU64::new(0);
+        let budget = 64 << 20;
+        assert!(try_reserve_gpu_upload(&counter, 16 << 20, budget));
+        assert!(try_reserve_gpu_upload(&counter, 48 << 20, budget));
+        assert_eq!(counter.load(Ordering::Relaxed), 64 << 20);
+        assert!(!try_reserve_gpu_upload(&counter, 16 << 20, budget));
+        assert_eq!(counter.load(Ordering::Relaxed), 64 << 20);
+
+        let near_max = AtomicU64::new(u64::MAX - 8);
+        assert!(!try_reserve_gpu_upload(&near_max, 16, u64::MAX));
+        assert_eq!(near_max.load(Ordering::Relaxed), u64::MAX - 8);
+    }
+
+    #[test]
+    fn gpu_upload_arena_idle_shortens_under_vram_pressure() {
+        assert_eq!(arena_idle_ms(0, false), IDLE_MS);
+        assert_eq!(arena_idle_ms(3, false), IDLE_MS);
+        assert_eq!(arena_idle_ms(0, true), IDLE_MS);
+        assert_eq!(arena_idle_ms(1, true), IDLE_MS);
+        assert_eq!(arena_idle_ms(2, true), GPU_UPLOAD_PRESSURE_IDLE_MS);
+        assert_eq!(arena_idle_ms(3, true), GPU_UPLOAD_EMERGENCY_IDLE_MS);
+        assert_eq!(arena_idle_ms(5, true), GPU_UPLOAD_EMERGENCY_IDLE_MS);
     }
 
     #[test]

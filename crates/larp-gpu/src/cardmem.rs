@@ -235,6 +235,13 @@ pub(crate) fn shared_spill_bytes() -> u64 {
     SHARED_USED_BYTES.load(Relaxed)
 }
 
+/// Active Adaptive VRAM Governor pressure tier (`0 = Comfort`, `1 = Warm`,
+/// `2 = Pressure`, `3 = Emergency`), lock-free atomic read.
+#[inline]
+pub(crate) fn governor_tier() -> u64 {
+    GOV_TIER.load(Relaxed)
+}
+
 /// True only when WDDM is genuinely spilling beyond normal D3D12 UPLOAD/READBACK
 /// non-local baseline (~900–1100 MiB on Windows 11): either dedicated VRAM is
 /// already at/above target alongside elevated non-local usage (`>= 1280 MiB`),
