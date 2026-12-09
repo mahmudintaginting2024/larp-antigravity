@@ -158,10 +158,13 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
         uint _12614;
         if (0.0f < asfloat(heap_srv_raw(_11569).Load<uint>(shifted(_11569, (min(((_11555 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))
         {
-            uint _11674 = c.geometry; // triangle +48 >> 8, through instance +60: CandidateGeometryIndex
             uint _11680 = p.records;
-            uint _11682 = (_11674 + _11554) * 116u;
-            uint _11689 = asuint(asfloat(heap_srv_raw(_11680).Load<uint>(shifted(_11680, (min(_11682, 2147483584u) >> 2u) * 4 + 0))));
+            uint _11682 = _10316;
+            // Wave-3 (v0.6-rc3): _11682 == _10316 and R[r] + 0 was already
+            // loaded from the immutable SRV into _11558 (and passed the mask
+            // test above); reuse _11558 to avoid a redundant global VRAM +
+            // view_shifts load inside the shadow-ray candidate loop.
+            uint _11689 = _11558;
             uint _12607;
             uint _12608;
             uint _12609;
@@ -620,7 +623,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     RayDesc ray = { origin, t0, direction, tmax };
     q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
     while (q.Proceed())

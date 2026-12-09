@@ -533,9 +533,28 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    if fast_math_denied(h) {
+        f.u64(9);
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Gelombang 3 (v0.6-rc3, Solusi 3.1B): precision- and NaN-sensitive programs
+/// permanently excluded from `LARP_FAST_SHADER_MATH` (`bitcode::opt::FAST_MATH`).
+/// Protects PR #3251 (SSR reflection quantization) and PR #1416 (visibility-buffer
+/// NaN propagation).
+const FAST_MATH_DENYLIST: &[u64] = &[
+    0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (PR #3251)
+    0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (PR #1416)
+    0xc4183d3cbee28e8e, // visibility-buffer shader (PR #1416)
+];
+
+/// Whether program hash `h` must never receive `bitcode::opt::FAST_MATH`.
+pub(super) fn fast_math_denied(h: u64) -> bool {
+    FAST_MATH_DENYLIST.contains(&h)
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -596,7 +615,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -609,6 +628,7 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("FAST_MATH_DENYLIST", FAST_MATH_DENYLIST.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -619,5 +639,14 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    #[test]
+    fn fast_math_denylist_protects_ssr_and_visbuf_shaders() {
+        assert!(fast_math_denied(0x7168dd781ca7efb9));
+        assert!(fast_math_denied(0xb96880482a17f632));
+        assert!(fast_math_denied(0xc4183d3cbee28e8e));
+        assert!(!fast_math_denied(0));
+        assert!(!fast_math_denied(0x1122_3344_5566_7788));
     }
 }

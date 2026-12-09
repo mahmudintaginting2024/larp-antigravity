@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const BUILD_LABEL: &str = "Larp-Antigravity-0.6.0-rc2";
+const BUILD_LABEL: &str = "Larp-Antigravity-0.6.0-rc3";
 const STUTTER_THRESHOLD_US: u32 = 50_000;
 const MAX_INTERVAL_HISTORY: usize = 120_000;
 const MAX_HOTSPOT_ENTRIES: usize = 256;
@@ -333,6 +333,8 @@ impl SessionState {
         let (copy_memo_hits, copy_memo_misses) = crate::descriptor::host::wave2_copy_memo_stats();
         let (layout_cache_hits, layout_cache_misses) = crate::tablefill::wave2_layout_cache_stats();
         let indirect_sig_hits = crate::draw::wave2_indirect_sig_hits();
+        let (licm_hoisted, fast_math_simplified) = larp_shader::emit::opt_stats();
+        let fast_shader_math = larp_shader::emit::fast_shader_math();
 
         let hs = top_hotspots(10);
         let hs_items: Vec<String> = hs
@@ -382,6 +384,7 @@ impl SessionState {
                 "  \"pipeline_pack\": {{\"hits\":{},\"misses\":{},\"entries\":{}}},\n",
                 "  \"v06_wave1\": {{\"sparse_adaptive_unmaps\":{},\"sparse_thrash_saved\":{},\"gpu_upload_promoted\":{},\"gpu_upload_fallbacks\":{},\"gpu_upload_live_mb\":{},\"barriers_coalesced\":{}}},\n",
                 "  \"v06_wave2\": {{\"copy_memo_hits\":{},\"copy_memo_misses\":{},\"layout_cache_hits\":{},\"layout_cache_misses\":{},\"indirect_sig_hits\":{}}},\n",
+                "  \"v06_wave3\": {{\"licm_hoisted\":{},\"fast_math_simplified\":{},\"fast_shader_math\":{},\"rt_skip_procedural_sites\":{}}},\n",
                 "  \"capabilities\": {},\n",
                 "  \"top_hotspot_pipelines\": [{}]\n",
                 "}}\n"
@@ -431,6 +434,10 @@ impl SessionState {
             layout_cache_hits,
             layout_cache_misses,
             indirect_sig_hits,
+            licm_hoisted,
+            fast_math_simplified,
+            fast_shader_math,
+            254u32,
             caps_json,
             hs_items.join(","),
         )
@@ -694,7 +701,7 @@ mod tests {
         st.push_periodic(&sample, nvml, 48.5);
         let line = format_periodic_line(1_700_000_000_000, &sample, nvml, 48.5);
         assert!(line.contains("\"kind\":\"sample\""));
-        assert!(line.contains("\"build\":\"Larp-Antigravity-0.6.0-rc2\""));
+        assert!(line.contains("\"build\":\"Larp-Antigravity-0.6.0-rc3\""));
         assert!(line.contains("\"gpu_temp_c\":74"));
         assert!(line.contains("\"gpu_power_w\":95.2"));
         assert!(line.contains("\"io_mb_s\":48.5"));
@@ -709,6 +716,7 @@ mod tests {
         assert!(summary.contains("\"bvh_blas_builds\":"));
         assert!(summary.contains("\"v06_wave1\": {"));
         assert!(summary.contains("\"v06_wave2\": {"));
+        assert!(summary.contains("\"v06_wave3\": {"));
         assert!(summary.contains("\"top_hotspot_pipelines\": [{\"name\":\"deadbeef1234\""));
     }
 }

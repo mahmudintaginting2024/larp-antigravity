@@ -208,6 +208,26 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// Gelombang 3 (v0.6-rc3, Solusi 3.1B): opt-in scoped float fast-math pass
+/// (`LARP_FAST_SHADER_MATH=1`), automatically skipped for denylisted precision-
+/// and NaN-sensitive shaders (`by_hash::FAST_MATH_DENYLIST`, PR #3251/#1416).
+/// Part of the translation key (`crate::SWITCHES`).
+pub fn fast_shader_math() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_fast_shader_math(std::env::var("LARP_FAST_SHADER_MATH").ok().as_deref()))
+}
+
+fn parse_fast_shader_math(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Cumulative Wave-3 compiler optimization counters: `(licm_hoisted, fast_math_simplified)`.
+pub fn opt_stats() -> (u64, u64) {
+    bitcode::opt::stats()
+}
+
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
